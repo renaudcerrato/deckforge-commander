@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { createInspectorFixture } from './helpers/inspector-harness.mjs';
 import { createInspectorBridge } from '../src/inspector/bridge.mjs';
-import { createInspectorController } from '../src/inspector/run.mjs';
+import { createInspectorController, installJsonImport } from '../src/inspector/run.mjs';
 import { parseArguments } from '../src/core/arguments.mjs';
 import { getInspectorConfiguration, validateSettings } from '../src/core/settings.mjs';
 
@@ -33,7 +33,7 @@ function harness(overrides = {}) {
     },
     setTimer(callback, delay) { const key = ++id; timers.set(key, { callback, delay }); return key; },
     clearTimer(key) { timers.delete(key); },
-    onSettings(configuration, protectedFields) { controller.hydrate(configuration, protectedFields); },
+    onSettings(configuration, protectedFields, options) { controller.hydrate(configuration, protectedFields, options); },
     onError(code, stage) { errors.push(code); controller.showError(code, stage); },
     onStatus(value) { statuses.push(value); controller.showStatus(value); },
     onConnectionState(snapshot) {
@@ -64,6 +64,558 @@ function harness(overrides = {}) {
   }
   return { bridge, controller, fields, sockets, timers, errors, statuses, connections, normal, connect, ready, reply, last, tick };
 }
+
+// IMPORT-2: real browser import/bridge behavior with DOM, socket and clock boundaries only.
+function jsonHarness() {
+  const h = harness(); h.ready();
+  const document = { getElementById(id) { return h.fields[id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] ?? (id === 'settings-status' ? h.fields.status : null); } };
+  installJsonImport(document, h.bridge);
+  return { ...h, async select(path) {
+    h.fields.importFile.click();
+    h.fields.importFile.value = path;
+  } };
+}
+
+// STATUS1: copy assertions describe guidance/limits rather than complete editorial sentences.
+for (const [code, guidance] of [
+  ['INVALID_EXECUTABLE', /program.*full path/i], ['INVALID_CWD', /full folder path/i],
+  ['ARGS_TEXT_INVALID', /quotes.*escapes.*Arguments/i], ['ARGS_JSON_INVALID', /arguments/i],
+  ['ARGS_NOT_ARRAY', /arguments/i], ['INVALID_ARGUMENT', /arguments/i],
+  ['INVALID_SETTINGS', /check.*settings/i], ['STATE_SAVE_FAILED', /confirm.*save.*reopen/i],
+  ['THEME_COLOR_INVALID', /six-digit.*#969696/i], ['INTERVAL_INVALID', /whole.*1.*86400/i],
+  ['ACTION_ON_PRESS_INVALID', /Start \/ Refresh.*Start \/ Stop/], ['TITLE_INVALID', /8192.*NUL/i],
+  ['SCRIPT_IMPORT_FAILED', /confirm.*settings.*link/i],
+  ['JSON_IMPORT_INVALID', /\b1\s*MiB\b/i],
+  ['JSON_IMPORT_READ_FAILED', /read.*JSON file.*open/i],
+  ['JSON_IMPORT_WRITE_FAILED', /save.*imported script/i],
+  ['JSON_IMPORT_UNCERTAIN', /confirm.*settings.*trying again/i],
+  ['JSON_IMPORT_BUSY', /wait.*finish.*select.*again/i],
+]) {
+  test(`STATUS1 ${code} provides fixed actionable plaintext guidance`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    // Act
+    h.controller.showError(code);
+    const diagnosed = h.fields.status.textContent;
+    h.controller.showError('<script>PRIVATE_PATH_TOKEN_PAYLOAD</script>');
+    // Assert: arbitrary backend text is never a status or HTML source.
+    assert.match(diagnosed, guidance);
+    assert.match(h.fields.status.textContent, /confirm.*save/i);
+    assert.doesNotMatch(h.fields.status.textContent, /PRIVATE|<script>/);
+    if (code === 'JSON_IMPORT_INVALID') {
+      assert.match(diagnosed, /\bJSON\s+file\b/i);
+      const fileScope = /\b(?:(?:complete|entire|whole)\s+(?:JSON\s+)?file|(?:total|overall)\s+(?:JSON\s+)?file\s+size|file[’']s\s+(?:total|overall)\s+size|file\s+as\s+a\s+whole)\b/i;
+      const hasFileLimit = text => text.split(/(?<=[.!?])\s+/).some((sentence, index, sentences) =>
+        /\b1\s*MiB\b/i.test(sentence) && (fileScope.test(sentence) || (
+          /\bits\s+(?:total|overall)\s+size\b/i.test(sentence)
+          && /\bJSON\s+file\b(?!.*\b(?:script|source)\b)/i.test(sentences[index - 1] ?? ''))));
+      assert.ok(hasFileLimit(diagnosed), 'the 1 MiB limit must describe the total JSON file size');
+      assert.ok(hasFileLimit('This JSON file isn’t valid. Check its total size, including the script: at most 1 MiB UTF-8.'));
+      assert.equal(hasFileLimit('This JSON file isn’t valid. Check the script’s total size: at most 1 MiB UTF-8.'), false);
+      assert.doesNotMatch(diagnosed, /\b(?:128\s*Ki?B|131[,_ ]?072)\b/i);
+    }
+    if (code.startsWith('JSON_IMPORT_')) assert.doesNotMatch(diagnosed, /unchanged|not changed|Arguments|Interval/i);
+  });
+}
+
+for (const state of ['pending typing', 'sent save', 'pending import', 'registration']) {
+  test(`STATUS1 ${state} rejects selection with busy guidance and no queued import`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    if (state === 'pending typing' || state === 'sent save') {
+      h.fields.title.value = 'local'; if (state === 'sent save') h.tick(200);
+    } else if (state === 'pending import') h.bridge.importJson('/synthetic/first.json');
+    else h.bridge.beginScriptImport(importToken);
+    const before = h.normal().length;
+    // Act: this file is unexamined and must not be diagnosed as invalid.
+    const accepted = h.bridge.importJson('/synthetic/PRIVATE_unexamined.json');
+    const busy = h.fields.status.textContent;
+    if (state === 'pending typing') h.tick(200);
+    h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings: { ...initial, title: 'local' },
+      ...(state === 'registration' ? { scriptToken: importToken, importSequence: 0 } : {}) });
+    h.tick(200);
+    // Assert: completion permits only an explicit new selection, never an automatic retry.
+    assert.equal(accepted, false); assert.equal(h.statuses.includes('import-busy'), true);
+    assert.match(busy, /wait.*finish.*select.*again/i);
+    assert.doesNotMatch(busy, /invalid|PRIVATE|contents|1 MiB/i);
+    if (state === 'pending import') assert.match(busy, /Importing/);
+    if (state === 'sent save' || state === 'pending typing') assert.match(busy, /Saving/);
+    assert.equal(h.normal().length, before + (state === 'pending typing' ? 1 : 0));
+    assert.equal(h.normal().some(message => message.payload?.changes?.path?.includes('PRIVATE')), false);
+    assert.equal(h.bridge.importJson('/synthetic/retry.json'), true);
+  });
+}
+
+for (const state of ['unconnected', 'handshaking', 'closed']) {
+  test(`STATUS1 ${state} import reports unavailable without blaming the file`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); });
+    if (state === 'handshaking') h.connect();
+    if (state === 'closed') { h.ready(); h.sockets[0].onclose(); }
+    const before = h.sockets.flatMap(socket => socket.sent).length;
+    // Act
+    const accepted = h.bridge.importJson('/synthetic/PRIVATE.json');
+    // Assert: an existing terminal save error outranks the new unavailable notice.
+    assert.equal(accepted, false); assert.equal(h.statuses.at(-1), 'import-unavailable');
+    assert.match(h.fields.status.textContent, state === 'closed' ? /confirm.*save/i : /reopen.*settings/i);
+    assert.doesNotMatch(h.fields.status.textContent, /PRIVATE|invalid|contents/i);
+    assert.equal(h.sockets.flatMap(socket => socket.sent).length, before);
+  });
+}
+
+for (const failure of ['timeout', 'send', 'close', 'malformed reply', 'invalid saved settings', 'unknown error']) {
+  test(`STATUS1 direct import ${failure} is uncertain and value-free, never invalid JSON`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    if (failure === 'send') h.sockets[0].send = () => { throw Error('PRIVATE_PATH_TOKEN_PAYLOAD'); };
+    // Act
+    const accepted = h.bridge.importJson('/synthetic/PRIVATE.json');
+    const request = h.last();
+    if (failure === 'timeout') h.tick(15000);
+    if (failure === 'close') h.sockets[0].onclose({ reason: 'PRIVATE_PATH_TOKEN_PAYLOAD' });
+    if (failure === 'malformed reply') h.sockets[0].onmessage({ data: '{PRIVATE' });
+    if (failure === 'invalid saved settings') h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: [] });
+    if (failure === 'unknown error') h.reply({ ...request, type: 'canvas:reply', status: 'error', diagnosticCode: '<script>PRIVATE</script>' });
+    // Assert
+    assert.equal(accepted, failure !== 'send');
+    assert.equal(h.errors.at(-1), 'JSON_IMPORT_UNCERTAIN');
+    assert.match(h.fields.status.textContent, /confirm.*settings/i);
+    assert.doesNotMatch(h.fields.status.textContent, /PRIVATE|<script>|invalid|unchanged/i);
+    assert.equal(h.fields.executable.value, initial.executable);
+  });
+}
+
+for (const firstFailure of ['error', 'timeout']) {
+  test(`STATUS1 direct import ${firstFailure} followed by close retains import uncertainty`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    h.bridge.importJson('/synthetic/PRIVATE.json');
+    const request = h.last(), socket = h.sockets[0];
+    // Act
+    if (firstFailure === 'error') socket.onerror({ message: 'PRIVATE_TRANSPORT' });
+    else h.tick(15000);
+    const failed = h.fields.status.textContent, errorsBeforeClose = h.errors.length;
+    socket.onclose({ reason: 'PRIVATE_CLOSE' });
+    socket.onclose({ reason: 'PRIVATE_DUPLICATE_CLOSE' });
+    h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, title: 'stale' } });
+    // Assert: repeated terminal callbacks and late acknowledgments cannot replace the operation's failure.
+    assert.equal(h.errors.at(-1), 'JSON_IMPORT_UNCERTAIN');
+    assert.equal(h.fields.status.textContent, failed); assert.match(failed, /confirm.*settings/i);
+    assert.doesNotMatch(failed, /PRIVATE|invalid|script imported/i);
+    if (firstFailure === 'error') assert.equal(h.errors.length, errorsBeforeClose);
+    assert.equal(h.fields.title.value, initial.title ?? '');
+  });
+}
+
+for (const operation of ['ordinary save', 'completed import', 'completed registration', 'pending save after registration failure']) {
+  test(`STATUS1 ${operation} still reports a subsequent connection failure`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    if (operation === 'ordinary save') h.bridge.edit({ title: 'pending' }, { immediate: true });
+    else if (operation === 'completed registration') registerImport(h);
+    else if (operation === 'pending save after registration failure') {
+      h.bridge.beginScriptImport(importToken);
+      h.reply({ ...h.last(), type: 'canvas:reply', status: 'error', diagnosticCode: 'STATE_SAVE_FAILED' });
+      h.fields.title.value = 'pending';
+    }
+    else {
+      h.bridge.importJson('/synthetic/input.json');
+      h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings: initial });
+    }
+    // Act
+    h.sockets[0].onclose();
+    // Assert: import-specific retention does not suppress ordinary transport errors.
+    assert.equal(h.errors.at(-1), 'STATE_SAVE_FAILED');
+    assert.match(h.fields.status.textContent, /confirm.*save.*reopen/i);
+  });
+}
+
+test('STATUS1 backend busy reply displays retry guidance without queuing the unexamined JSON selection', t => {
+  // Arrange
+  const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+  h.bridge.importJson('/synthetic/PRIVATE_unexamined.json');
+  const request = h.last(), beforeReply = h.normal().length;
+  // Act: the backend may be importing a URL even when the inspector has no pending request.
+  h.reply({ ...request, type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_BUSY' });
+  h.tick(200); h.tick(15000);
+  // Assert
+  assert.equal(h.errors.at(-1), 'JSON_IMPORT_BUSY');
+  assert.match(h.fields.status.textContent, /wait.*finish.*select.*again/i);
+  assert.doesNotMatch(h.fields.status.textContent, /PRIVATE|invalid|confirm|contents/i);
+  assert.equal(h.normal().length, beforeReply);
+  assert.equal(h.fields.executable.value, initial.executable);
+  assert.equal(h.bridge.importJson('/synthetic/retry.json'), true);
+});
+
+test('STATUS1 ChatGPT registration cannot clear an unresolved direct import failure', t => {
+  // Arrange
+  const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+  h.bridge.importJson('/synthetic/input.json');
+  h.reply({ ...h.last(), type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_WRITE_FAILED' });
+  const failed = h.fields.status.textContent;
+  // Act
+  h.controller.showNotice();
+  registerImport(h);
+  h.controller.showNotice('chatgpt-json');
+  const afterRegistration = h.fields.status.textContent;
+  h.bridge.importJson('/synthetic/retry.json');
+  h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings: initial });
+  // Assert: registration is not a settings acknowledgment; confirmed replacement is.
+  assert.match(failed, /save.*imported script/i); assert.equal(afterRegistration, failed);
+  assert.equal(h.statuses.at(-1), 'imported'); assert.doesNotMatch(h.fields.status.textContent, /couldn.t save/i);
+});
+
+for (const previousError of [false, true]) for (const failure of [
+  'timeout', 'send', 'error reply', 'unknown reply', 'malformed reply', 'invalid settings', 'invalid configuration', 'missing token', 'invalid token', 'error event', 'close',
+]) {
+  test(`STATUS1 registration ${failure} ${previousError ? 'preserves the unresolved import error' : 'offers link-specific guidance'}`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    if (previousError) {
+      h.bridge.importJson('/synthetic/input.json');
+      h.reply({ ...h.last(), type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_READ_FAILED' });
+    }
+    const previous = h.fields.status.textContent, errors = [...h.errors], socket = h.sockets[0];
+    let request;
+    if (failure === 'send') socket.send = text => { request = JSON.parse(text).payload; throw Error('PRIVATE_SEND'); };
+    // Act
+    h.bridge.beginScriptImport(importToken);
+    request ??= h.last();
+    const messagesAfterRegistration = h.normal().length;
+    if (failure === 'timeout') h.tick(15000);
+    if (failure === 'error reply' || failure === 'unknown reply') {
+      h.reply({ ...request, type: 'canvas:reply', status: 'error', diagnosticCode: failure === 'error reply' ? 'STATE_SAVE_FAILED' : 'PRIVATE_UNKNOWN' });
+    }
+    if (failure === 'malformed reply') socket.onmessage({ data: '{PRIVATE' });
+    if (failure === 'invalid settings') h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: [] });
+    if (failure === 'invalid configuration') h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { executable: 42 }, scriptToken: importToken, importSequence: 0 });
+    if (failure === 'missing token') h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: initial });
+    if (failure === 'invalid token') h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: initial, scriptToken: 'PRIVATE_TOKEN', importSequence: 0 });
+    if (failure === 'error event') socket.onerror({ message: 'PRIVATE_ERROR' });
+    if (failure === 'close') socket.onclose({ reason: 'PRIVATE_CLOSE' });
+    h.controller.showNotice('chatgpt-json');
+    const failed = h.fields.status.textContent;
+    socket.onclose({ reason: 'PRIVATE_LATER_CLOSE' });
+    socket.onclose({ reason: 'PRIVATE_DUPLICATE_CLOSE' });
+    h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, title: 'stale' }, scriptToken: importToken, importSequence: 0 });
+    // Assert: no settings-save error, private exception, late success, or fallback replaces this outcome.
+    assert.equal(h.statuses.includes('registration-failed'), true); assert.deepEqual(h.errors, errors);
+    if (previousError) assert.equal(failed, previous);
+    else assert.match(failed, /import link.*Import JSON.*reopen.*Ask ChatGPT/i);
+    assert.equal(h.fields.status.textContent, failed); assert.equal(h.fields.title.value, initial.title ?? '');
+    assert.equal(h.normal().length, messagesAfterRegistration);
+    assert.doesNotMatch(failed, /PRIVATE|confirm.*save|browser.*opened|script imported/i);
+  });
+}
+
+for (const terminal of ['send', 'close']) for (const previousError of [false, true]) {
+  test(`STATUS1 registration ${terminal} retains feedback after an unsent title edit${previousError ? ' with an earlier import error' : ''}`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    if (previousError) {
+      h.bridge.importJson('/synthetic/input.json');
+      h.reply({ ...h.last(), type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_READ_FAILED' });
+    }
+    const socket = h.sockets[0]; let request;
+    if (terminal === 'send') socket.send = text => { request = JSON.parse(text).payload; throw Error('PRIVATE_SEND'); };
+    h.bridge.beginScriptImport(importToken); request ??= h.last();
+    if (terminal === 'close') socket.onclose({ reason: 'PRIVATE_CLOSE' });
+    const feedback = h.fields.status.textContent, beforeEdit = h.normal().length;
+    // Act
+    h.fields.title.value = 'unsent title'; h.tick(200); h.tick(15000);
+    h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, title: 'stale' }, scriptToken: importToken, importSequence: 0 });
+    // Assert: visible local edits are not save acknowledgments, and terminal transport queues nothing.
+    assert.equal(h.fields.title.value, 'unsent title');
+    if (previousError) assert.equal(h.fields.status.textContent, feedback);
+    else assert.match(h.fields.status.textContent, /confirm.*save.*reopen/i);
+    assert.equal(h.errors.at(-1), 'STATE_SAVE_FAILED');
+    assert.match(feedback, previousError ? /read.*JSON file/i : /import link.*reopen/i);
+    assert.doesNotMatch(feedback, /PRIVATE|script imported/i); assert.equal(h.normal().length, beforeEdit);
+  });
+}
+
+for (const terminal of ['send', 'close']) for (const retry of ['picker', 'Ask ChatGPT']) for (const previousError of [false, true]) {
+  test(`STATUS1 built registration ${terminal} then ${retry} retry keeps an unsent title diagnosed${previousError ? ' below the original import error' : ''}`, t => {
+    // Arrange: real entry/controller/bridge; only DOM, crypto, socket and clock boundaries are faked.
+    const script = readFileSync(new URL('../git.renaudcerrato.deckforge.sdPlugin/ui/run.js', import.meta.url), 'utf8');
+    const fixture = createInspectorFixture(readFileSync(new URL('../git.renaudcerrato.deckforge.sdPlugin/ui/run.html', import.meta.url), 'utf8'));
+    const sockets = [], timers = new Map(), events = new Map(); let timerId = 0, registration;
+    const window = { addEventListener(type, callback) { events.set(type, callback); } };
+    const document = { readyState: 'complete', addEventListener() {}, getElementById: fixture.getElementById };
+    class Socket {
+      constructor() { this.sent = []; sockets.push(this); }
+      send(text) {
+        const message = JSON.parse(text);
+        if (message.payload?.type === 'canvas:script') {
+          registration = message.payload;
+          if (terminal === 'send') throw Error('PRIVATE_REGISTRATION_SEND');
+        }
+        this.sent.push(message);
+      }
+      close() {}
+    }
+    runInNewContext(script, { window, document, WebSocket: Socket, TextEncoder,
+      crypto: { getRandomValues(bytes) { bytes.fill(1); return bytes; } },
+      setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
+      clearTimeout(id) { timers.delete(id); },
+    }, { timeout: 1000 });
+    t.after(() => events.get('unload')());
+    window.connectElgatoStreamDeckSocket('12345', 'pi-id', 'registerPropertyInspector', '{}', JSON.stringify({
+      context: 'key', action: 'git.renaudcerrato.deckforge.stream', payload: { settings: initial },
+    }));
+    const socket = sockets[0], fields = fixture.fields;
+    const lastRequest = () => socket.sent.filter(message => message.event === 'sendToPlugin').at(-1).payload;
+    const reply = payload => socket.onmessage({ data: JSON.stringify({ event: 'sendToPropertyInspector', payload }) });
+    socket.onopen();
+    reply({ ...lastRequest(), type: 'canvas:reply', status: 'challenge', token: 'challenge', settings: initial });
+    reply({ ...lastRequest(), type: 'canvas:reply', status: 'saved', settings: initial });
+    if (previousError) {
+      fields.importFile.value = '/synthetic/input.json';
+      reply({ ...lastRequest(), type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_READ_FAILED' });
+    }
+    fields.askChatgpt.dispatch('click');
+    assert.ok(registration);
+    if (terminal === 'close') socket.onclose({ reason: 'PRIVATE_CLOSE' });
+    const originalFeedback = fields.status.textContent, beforeRetry = socket.sent.length;
+    // Act: disposable notices from later failed attempts must not allow an unsent edit to go silent.
+    if (retry === 'picker') fields.importFile.value = '/synthetic/PRIVATE_retry.json';
+    else fields.askChatgpt.dispatch('click');
+    fields.title.value = 'unsent title';
+    for (const [id, timer] of [...timers]) { timers.delete(id); timer.callback(); }
+    reply({ ...registration, type: 'canvas:reply', status: 'saved', scriptToken: importToken, importSequence: 0,
+      settings: { ...initial, title: 'stale' } });
+    socket.onclose({ reason: 'PRIVATE_DUPLICATE_CLOSE' });
+    // Assert: actual failed-save guidance or the unresolved earlier diagnosis, never false confirmation or retry.
+    assert.match(originalFeedback, previousError ? /read.*JSON file/i : /import link.*reopen/i);
+    if (previousError) assert.equal(fields.status.textContent, originalFeedback);
+    else assert.match(fields.status.textContent, /confirm.*save.*reopen/i);
+    assert.doesNotMatch(fields.status.textContent, /PRIVATE|script imported|Saving/i);
+    assert.equal(fields.title.value, 'unsent title'); assert.equal(fields.executable.value, initial.executable);
+    assert.equal(socket.sent.length, beforeRetry); assert.equal(timers.size, 0); assert.equal(sockets.length, 1);
+  });
+}
+
+for (const [label, settings] of [
+  ['array', []], ['null', null], ['invalid configuration', { ...initial, executable: 42, title: 'PRIVATE_CALLBACK' }],
+]) {
+  test(`STATUS1 saved URL callback with ${label} is an import failure, never registration success or hydration`, t => {
+    // Arrange
+    const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+    const { request } = registerImport(h), beforeCallback = h.normal().length;
+    const previous = { executable: h.fields.executable.value, title: h.fields.title.value, argsText: h.fields.argsText.value };
+    const statuses = h.statuses.length;
+    // Act
+    h.reply({ ...request, type: 'canvas:script-result', importSequence: 1, status: 'saved', settings });
+    const failed = h.fields.status.textContent;
+    // Assert: reject the entire invalid snapshot, not just the field that failed validation.
+    assert.equal(h.errors.at(-1), 'SCRIPT_IMPORT_FAILED'); assert.match(failed, /import.*confirm/i);
+    assert.doesNotMatch(failed, /PRIVATE|prepare.*link|script imported/i);
+    assert.equal(h.statuses.slice(statuses).includes('registration-failed'), false);
+    assert.equal(h.statuses.slice(statuses).includes('imported'), false);
+    assert.deepEqual({ executable: h.fields.executable.value, title: h.fields.title.value, argsText: h.fields.argsText.value }, previous);
+    assert.equal(h.normal().length, beforeCallback);
+    // A later valid URL callback retains the existing partial-import semantics and clears the failure.
+    h.reply({ ...request, type: 'canvas:script-result', importSequence: 2, status: 'saved', settings: { ...initial, title: 'confirmed' } });
+    assert.equal(h.fields.title.value, 'confirmed'); assert.equal(h.statuses.at(-1), 'imported');
+  });
+}
+
+test('STATUS1 registration failure cannot overwrite a local invalid draft', t => {
+  // Arrange
+  const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); });
+  const settings = { executable: initial.executable, argsText: initial.argsText, cwd: '', intervalSeconds: 60, actionOnPress: 'refresh' };
+  h.bridge.connect('12345', 'pi-id', 'registerPropertyInspector', '{}', JSON.stringify({
+    context: 'key-context', action: 'git.renaudcerrato.deckforge.loop', payload: { settings },
+  }));
+  h.sockets[0].onopen();
+  h.reply({ ...h.last(), type: 'canvas:reply', status: 'challenge', token: 'test-token', settings });
+  h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings });
+  h.fields.intervalPreset.value = 'custom'; h.fields.intervalSeconds.value = '0';
+  const invalid = h.fields.status.textContent;
+  // Act
+  h.bridge.beginScriptImport(importToken); h.tick(15000);
+  // Assert
+  assert.equal(h.fields.status.textContent, invalid); assert.match(invalid, /whole.*1.*86400/i);
+  assert.equal(h.fields.intervalSeconds.value, '0'); assert.deepEqual(h.errors, []);
+  // A later unsent edit also stays below the local overlay, then becomes visible on correction.
+  const beforeClose = h.normal().length;
+  h.sockets[0].onclose(); h.fields.title.value = 'unsent title';
+  assert.equal(h.fields.status.textContent, invalid); assert.equal(h.fields.intervalSeconds.value, '0');
+  h.fields.intervalSeconds.value = '60'; h.tick(200);
+  assert.match(h.fields.status.textContent, /confirm.*save.*reopen/i);
+  assert.equal(h.errors.at(-1), 'STATE_SAVE_FAILED'); assert.equal(h.normal().length, beforeClose);
+});
+
+test('STATUS1 registration failure cannot overwrite newer save progress or its confirmed outcome', t => {
+  // Arrange
+  const h = harness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); }); h.ready();
+  h.bridge.beginScriptImport(importToken);
+  const registration = h.last();
+  h.fields.title.value = 'new draft';
+  // Act
+  h.reply({ ...registration, type: 'canvas:reply', status: 'error', diagnosticCode: 'PRIVATE_UNKNOWN' });
+  const progress = h.fields.status.textContent;
+  h.tick(200);
+  h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings: { ...initial, title: 'new draft' } });
+  // Assert
+  assert.match(progress, /Saving/); assert.equal(h.fields.status.textContent, '');
+  assert.equal(h.fields.title.value, 'new draft'); assert.deepEqual(h.errors, []);
+});
+
+test('JSON SDPI selection sends one direct path request and hydrates confirmed plaintext settings', async () => {
+  // Arrange
+  const h = jsonHarness(), path = '/synthetic/PRIVATE.json';
+  // Act
+  const before = h.normal().length;
+  await h.select(path); const request = h.last();
+  h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, executable: '/managed/script.py', title: '<img onerror=PRIVATE>' } });
+  // Assert: fixture innerHTML throws; untrusted values must remain text.
+  assert.deepEqual(request.changes, { path }); assert.equal(request.type, 'canvas:import');
+  assert.equal(h.fields.title.value, '<img onerror=PRIVATE>'); assert.equal(h.statuses.at(-1), 'imported');
+  assert.equal(h.normal().length, before + 1); assert.equal(h.fields.executable.value, '/managed/script.py');
+  assert.equal(h.sockets.length, 1); assert.equal(h.normal().some(message => message.event === 'setSettings'), false);
+  h.controller.dispose(); h.bridge.disconnect();
+});
+
+for (const invalidField of ['intervalSeconds', 'actionOnPress']) for (const saved of [true, false]) {
+  test(`${saved ? 'successful' : 'failed'} JSON import ${saved ? 'clears' : 'preserves'} local ${invalidField} validation`, () => {
+    // Arrange: invalid local drafts never leave the controller as settings edits.
+    const h = harness(), settings = { executable: '/old', argsText: '', cwd: '', intervalSeconds: 17, actionOnPress: 'stop' };
+    h.bridge.connect('12345', 'pi-id', 'registerPropertyInspector', '{}', JSON.stringify({
+      context: 'key-context', action: 'git.renaudcerrato.deckforge.loop', payload: { settings },
+    }));
+    h.sockets.at(-1).readyState = 1; h.sockets.at(-1).onopen();
+    h.reply({ ...h.last(), type: 'canvas:reply', status: 'challenge', token: 'test-token', settings });
+    h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings });
+    h.fields.intervalPreset.value = 'custom';
+    h.fields[invalidField].value = '';
+    const staleValidation = h.fields.status.textContent;
+    // Act: selection alone must not discard an invalid draft before confirmation.
+    const accepted = h.bridge.importJson('/synthetic/complete.json');
+    const pendingDraft = h.fields[invalidField].value;
+    const beforeReply = h.normal().length;
+    h.reply({ ...h.last(), type: 'canvas:reply', status: saved ? 'saved' : 'error', diagnosticCode: 'INVALID_SETTINGS', settings: {
+      ...settings, executable: '/managed/new.py', intervalSeconds: 60, actionOnPress: 'refresh',
+    } });
+    // Assert: only confirmed imports supersede local validation; neither outcome triggers another save.
+    assert.notEqual(staleValidation, ''); assert.equal(accepted, true); assert.equal(pendingDraft, '');
+    if (saved) {
+      assert.equal(h.fields.intervalSeconds.value, '60'); assert.equal(h.fields.intervalPreset.value, '60');
+      assert.equal(h.fields.customInterval.hidden, true); assert.equal(h.fields.actionOnPress.value, 'refresh');
+      assert.equal(h.statuses.at(-1), 'imported'); assert.equal(h.fields.status.textContent.includes(staleValidation), false);
+    } else {
+      assert.equal(h.fields[invalidField].value, ''); assert.equal(h.fields.executable.value, settings.executable);
+      assert.equal(h.fields.status.textContent, staleValidation); assert.equal(h.statuses.at(-1), 'error');
+    }
+    assert.equal(h.normal().length, beforeReply);
+    h.controller.dispose(); h.bridge.disconnect();
+  });
+}
+
+for (const [label, path] of [['relative path', 'relative.json'], ['NUL path', '/synthetic/bad\0.json'], ['oversized path', '/' + 'x'.repeat(8192)]]) {
+  test(`JSON picker rejects ${label} without an import request`, async () => {
+    // Arrange
+    const h = jsonHarness(), before = h.normal().length;
+    // Act
+    await h.select(path);
+    // Assert
+    assert.equal(h.normal().length, before); assert.equal(h.statuses.at(-1), 'import-path-invalid');
+    assert.match(h.fields.status.textContent, /choose.*JSON file.*computer/i);
+    assert.equal(h.fields.status.textContent.includes(path), false);
+    assert.equal(h.fields.executable.value, initial.executable); h.controller.dispose(); h.bridge.disconnect();
+  });
+}
+
+test('JSON picker is recreated and allows the same path to be selected again', async () => {
+  // Arrange
+  const h = jsonHarness(), original = h.fields.importFile, path = '/synthetic/repeated.json';
+  // Act
+  await h.select(path); const first = h.last(), replacement = h.fields.importFile;
+  h.reply({ ...first, type: 'canvas:reply', status: 'saved', settings: { ...initial, executable: '/managed/first.py' } });
+  await h.select(path); const second = h.last();
+  original.value = '/synthetic/retired.json';
+  // Assert
+  assert.notEqual(replacement, original); assert.equal(replacement.getAttribute('value'), null);
+  assert.deepEqual(second.changes, { path }); assert.equal(second.type, 'canvas:import');
+  assert.ok(second.requestId > first.requestId); assert.deepEqual(h.last(), second);
+  h.controller.dispose(); h.bridge.disconnect();
+});
+
+test('native JSON picker cancellation sends nothing and preserves settings and status', async () => {
+  // Arrange
+  const h = jsonHarness(), before = h.normal().length, status = h.fields.status.textContent, picker = h.fields.importFile;
+  // Act
+  h.fields.importFile.click(); h.fields.importFile.value = '';
+  h.fields.importFile.value = undefined;
+  // Assert
+  assert.equal(h.normal().length, before); assert.equal(h.fields.importFile, picker);
+  assert.equal(h.fields.executable.value, initial.executable); assert.equal(h.fields.status.textContent, status);
+  h.controller.dispose(); h.bridge.disconnect();
+});
+
+for (const phase of ['importing', 'imported', 'error']) {
+  test(`STATUS1 picker cancellation preserves ${phase} without becoming a new action`, async t => {
+    // Arrange
+    const h = jsonHarness(); t.after(() => { h.controller.dispose(); h.bridge.disconnect(); });
+    h.bridge.importJson('/synthetic/input.json');
+    if (phase !== 'importing') h.reply({ ...h.last(), type: 'canvas:reply', status: phase === 'imported' ? 'saved' : 'error',
+      settings: initial, diagnosticCode: 'JSON_IMPORT_INVALID' });
+    const status = h.fields.status.textContent, before = h.normal().length;
+    // Act
+    await h.select('');
+    // Assert
+    assert.notEqual(status, ''); assert.equal(h.fields.status.textContent, status);
+    assert.equal(h.normal().length, before); assert.equal(h.fields.executable.value, initial.executable);
+  });
+}
+
+for (const change of ['timeout', 'disconnect', 'reconnect']) {
+  test(`JSON late saved reply cannot survive ${change}`, async () => {
+    // Arrange
+    const h = jsonHarness(); await h.select('/synthetic/old.json'); const request = h.last();
+    // Act
+    if (change === 'timeout') h.tick(15000);
+    if (change === 'disconnect') h.bridge.disconnect();
+    if (change === 'reconnect') h.ready({ ...initial, executable: '/current/program' });
+    const before = h.normal().length, executable = h.fields.executable.value, status = h.fields.status.textContent;
+    h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, executable: '/stale/program' } });
+    // Assert
+    assert.equal(h.normal().length, before);
+    assert.equal(h.fields.executable.value, executable); assert.equal(h.fields.status.textContent, status);
+    h.controller.dispose(); h.bridge.disconnect();
+  });
+}
+
+for (const defect of ['context', 'inspectorId', 'requestId']) {
+  test(`JSON direct import rejects a foreign ${defect} reply`, () => {
+    // Arrange
+    const h = harness(); h.ready(); const accepted = h.bridge.importJson('/synthetic/input.json'), request = h.last();
+    const status = h.fields.status.textContent;
+    // Act
+    h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, executable: '/foreign/program' },
+      [defect]: defect === 'requestId' ? request.requestId + 1 : 'foreign' });
+    // Assert
+    assert.equal(accepted, true); assert.equal(h.fields.executable.value, initial.executable);
+    assert.equal(h.fields.status.textContent, status); assert.deepEqual(h.errors, []);
+    h.controller.dispose(); h.bridge.disconnect();
+  });
+}
+
+test('JSON pending import consumes edits and duplicate selection without queuing work', () => {
+  // Arrange
+  const h = harness(); h.ready();
+  // Act
+  const first = h.bridge.importJson('/synthetic/input.json'), edit = h.bridge.edit({ title: 'blocked' }), second = h.bridge.importJson('/synthetic/second.json');
+  const request = h.last();
+  h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: initial }); h.tick(200);
+  const afterReply = h.normal().length, later = h.bridge.importJson('/synthetic/second.json');
+  // Assert
+  assert.equal(first, true); assert.equal(edit, false); assert.equal(second, false);
+  assert.equal(later, true); assert.equal(h.normal().length, afterReply + 1);
+  assert.equal(h.normal().filter(message => message.payload?.type === 'canvas:import').length, 2);
+  assert.equal(h.normal().some(message => message.payload?.type === 'canvas:edit'), false);
+  h.controller.dispose(); h.bridge.disconnect();
+});
 
 for (const resumeRequested of [true, false]) {
   test(`Stream inspector cannot edit saved intent ${resumeRequested} even inside a mixed configuration edit`, () => {
@@ -156,7 +708,7 @@ test('current import failure is fixed plaintext; a later success clears it witho
   const failure = h.fields.status.textContent;
   h.reply({ ...request, type: 'canvas:script-result', importSequence: 2, status: 'saved', settings: { ...initial, title: '<script>PRIVATE</script>' } });
   // Assert
-  assert.match(failure, /^Script import could not be confirmed\./); assert.equal(failure.includes('PRIVATE'), false);
+   assert.match(failure, /import.*confirm/i); assert.equal(failure.includes('PRIVATE'), false);
   assert.equal(h.fields.title.value, '<script>PRIVATE</script>'); assert.equal(h.fields.status.textContent, 'Script imported. Press the key to run.');
   assert.deepEqual(h.errors, ['SCRIPT_IMPORT_FAILED']); h.controller.dispose(); h.bridge.disconnect();
 });
@@ -340,7 +892,8 @@ test('malformed legacy remains intact and gives a fixed diagnosis without guesse
   assert.deepEqual(settings, original);
   assert.equal(h.fields.argsText.value, undefined);
   assert.deepEqual(h.errors, ['ARGS_JSON_INVALID']);
-  assert.equal(h.fields.status.textContent, 'Replace the invalid legacy arguments.');
+   assert.match(h.fields.status.textContent, /arguments/i);
+   assert.equal(h.fields.status.textContent.includes('private-invalid-legacy'), false);
   assert.deepEqual(h.sockets, []);
 });
 
@@ -392,7 +945,7 @@ test('absolute picker sends immediately while invalid selections retain previous
   assert.equal(h.normal().length, count);
   assert.equal(h.fields.executable.value, '/selected folder/program');
   assert.deepEqual(h.errors, Array(5).fill('INVALID_EXECUTABLE'));
-  assert.equal(h.fields.status.textContent, 'Choose an absolute executable path.');
+   assert.match(h.fields.status.textContent, /program.*full path/i);
 });
 
 test('late acknowledgment cannot overwrite newer pending typing or claim it saved', () => {
@@ -457,7 +1010,7 @@ test('reply timeout reports unconfirmed settings and late saved reply is ignored
   // Assert
   assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']);
   assert.equal(h.statuses.at(-1), 'error');
-  assert.equal(h.fields.status.textContent, 'Settings could not be confirmed.');
+   assert.match(h.fields.status.textContent, /confirm.*save/i);
   assert.equal(h.fields.argsText.value, 'local');
 });
 
@@ -481,7 +1034,8 @@ test('untrusted error replies expose only allowlisted inspector diagnosis', () =
   h.reply({ ...h.last(), type: 'canvas:reply', status: 'error', diagnosticCode: '<script>private-stderr</script>' });
   // Assert
   assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']);
-  assert.equal(h.fields.status.textContent, 'Settings could not be confirmed.');
+   assert.match(h.fields.status.textContent, /confirm.*save/i);
+   assert.equal(h.fields.status.textContent.includes('private-stderr'), false);
 });
 
 test('reconnection changes inspector session and ignores old socket callbacks', () => {
@@ -934,11 +1488,19 @@ test('transport error reports a fixed failure and pending typing cannot leak int
   const before = h.sockets[0].sent.length;
   // Act
   h.sockets[0].onerror({ type: 'error', message: 'forbidden-private-error' });
+  assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']);
+  h.sockets[0].onclose({ reason: 'forbidden-close-body' });
+  h.sockets[0].onclose({ reason: 'forbidden-duplicate-close-body' });
+  assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']); // Terminal callbacks remain idempotent before a new edit.
   h.fields.argsText.userEdit('forbidden-argument-text');
+  h.tick(200); h.tick(15000);
+  h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings: { ...initial, argsText: 'stale' } });
   const errorState = h.bridge.getConnectionState();
   // Assert
-  assert.equal(h.fields.status.textContent, 'Settings could not be confirmed.');
-  assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']);
+   assert.match(h.fields.status.textContent, /confirm.*save/i);
+  assert.deepEqual(h.errors, ['STATE_SAVE_FAILED', 'STATE_SAVE_FAILED']); // The unsent edit reports its own failure.
+  assert.equal(h.fields.argsText.value, 'forbidden-argument-text'); assert.equal(h.timers.size, 0);
+  assert.equal(h.fields.status.textContent.includes('forbidden'), false);
   assert.equal(JSON.stringify(h.connections).includes('forbidden'), false);
   assert.equal(JSON.stringify(errorState).includes('forbidden'), false);
   assert.equal(h.sockets[0].sent.length, before);
@@ -954,7 +1516,7 @@ test('socket close never publishes event reason, raw exception or diagnostic tra
   const state = h.bridge.getConnectionState();
   // Assert
   assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']);
-  assert.equal(h.fields.status.textContent, 'Settings could not be confirmed.');
+   assert.match(h.fields.status.textContent, /confirm.*save/i);
   assert.equal(JSON.stringify(state).includes('forbidden'), false);
   assert.equal(JSON.stringify(h.connections).includes('forbidden'), false);
   assert.deepEqual(traceMessages(h.sockets[0]), []);
@@ -973,6 +1535,7 @@ test('P6 socket construction failure retains Error through valid typing and drop
   // Act
   h.bridge.connect('12345', 'pi-id', 'registerPropertyInspector', '{}', JSON.stringify({ context: 'key', action: 'git.renaudcerrato.deckforge.stream', payload: { settings: initial } }));
   const state = h.bridge.getConnectionState();
+  assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']); // Construction fails once before any edit is attempted.
   h.fields.argsText.userEdit('forbidden-local-draft');
   const local = h.fields.argsText.value;
   h.tick(200); h.tick(15000);
@@ -986,10 +1549,11 @@ test('P6 socket construction failure retains Error through valid typing and drop
   h.tick(200);
   // Assert
   assert.equal(state.bindingValid, true);
-  assert.deepEqual(h.errors, ['STATE_SAVE_FAILED']);
+  assert.deepEqual(h.errors, ['STATE_SAVE_FAILED', 'STATE_SAVE_FAILED']); // One construction failure, one unsent-edit failure.
   assert.equal(JSON.stringify(h.connections).includes('forbidden'), false);
   assert.deepEqual(h.sockets, []);
-  assert.deepEqual(failed, { status: 'Settings could not be confirmed.', timers: 0, sockets: 0 });
+   assert.match(failed.status, /confirm.*save/i);
+   assert.deepEqual({ timers: failed.timers, sockets: failed.sockets }, { timers: 0, sockets: 0 });
   assert.equal(local, 'forbidden-local-draft');
   assert.equal(h.fields.argsText.value, 'next-binding'); assert.equal(h.fields.status.textContent, '');
   assert.equal(h.timers.size, 0);
@@ -1095,7 +1659,7 @@ test('malformed native theme edit is fixed-diagnostic rejected without save or d
   // Assert
   assert.equal(h.normal().length, before);
   assert.ok(h.errors.length > 0 && h.errors.every(code => code === 'THEME_COLOR_INVALID'));
-  assert.equal(h.fields.status.textContent, 'Choose a six-digit hex theme color.');
+   assert.match(h.fields.status.textContent, /six-digit hex color/i);
   assert.deepEqual(traceMessages(h.sockets[0]), []);
   assert.equal(JSON.stringify(h.sockets[0].sent).includes('private-css-injection'), false);
 });

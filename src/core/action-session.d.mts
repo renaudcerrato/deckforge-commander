@@ -11,6 +11,8 @@ export interface ActionSession {
 	press(settings?: unknown): Promise<void>;
 	/** Meaningful execution edits recover only after certain cleanup and latest matching configuration confirmation. */
 	applySettings(settings: unknown): Promise<void>;
+	/** Cancel all intent and stop owned work even for an identical replacement. */
+	stopForReplacement(): Promise<void>;
 	disappear(): Promise<void>;
 	/** Stop on disconnect; retain same-session intent only when remembering is enabled. */
 	setConnected(connected: boolean): Promise<void>;

@@ -901,5 +901,6 @@ export function createCycleSession({
   }
 
   return { appear, keyDown, keyUp, applySettings, disappear, setConnected, reconcileAvailability,
+    stopForReplacement: () => disable(),
     persistenceFailed, refreshAppearance, whenIdle, getState };
 }

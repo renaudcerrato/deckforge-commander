@@ -33,6 +33,7 @@ const SAFE_REASONS = new Set([
   'ARGS_TEXT_INVALID', 'ARGS_JSON_INVALID', 'ARGS_NOT_ARRAY', 'INVALID_ARGUMENT',
   'THEME_COLOR_INVALID', 'INTERVAL_INVALID', 'ACTION_ON_PRESS_INVALID', 'TITLE_INVALID',
   'SCRIPT_IMPORT_FAILED',
+  'JSON_IMPORT_INVALID', 'JSON_IMPORT_READ_FAILED', 'JSON_IMPORT_WRITE_FAILED', 'JSON_IMPORT_UNCERTAIN', 'JSON_IMPORT_BUSY',
 ]);
 // Temporary, value-free diagnostics for the inspector save boundary.
 export const DIAGNOSTIC_STAGES = new Set([
@@ -107,8 +108,16 @@ export function createInspectorBridge({
     finally { observingConnection = false; }
   }
 
-  function failure(code = 'STATE_SAVE_FAILED', stage = 'INSPECTOR_TRANSPORT') {
-    onError(SAFE_REASONS.has(code) ? code : 'STATE_SAVE_FAILED',
+  function failure(code = 'STATE_SAVE_FAILED', stage = 'INSPECTOR_TRANSPORT', operation = latestRequest?.type) {
+    if (operation === 'canvas:script' && stage !== 'INSPECTOR_EDIT') {
+      latestRequest.diagnosticCode = 'SCRIPT_REGISTRATION_FAILED';
+      onStatus('registration-failed');
+      return;
+    }
+    const reason = SAFE_REASONS.has(code) ? code : 'STATE_SAVE_FAILED';
+    // A timed-out import is inactive, but a later socket close must retain its operation-specific failure.
+    if (latestRequest?.type === 'canvas:import') latestRequest.diagnosticCode = reason;
+    onError(reason,
       DIAGNOSTIC_STAGES.has(stage) ? stage : 'INSPECTOR_TRANSPORT');
     onStatus('error');
   }
@@ -117,11 +126,17 @@ export function createInspectorBridge({
     return new Set([...versions.keys()].filter(key => versions.get(key) !== (acknowledged.get(key) ?? 0)));
   }
 
-  function hydrate(settings) {
+  function hydrate(settings, { replacement = false, operation = null } = {}) {
+    const failureCode = replacement ? 'JSON_IMPORT_UNCERTAIN'
+      : operation === 'canvas:script-result' ? 'SCRIPT_IMPORT_FAILED' : 'STATE_SAVE_FAILED';
     try {
       const project = bindingValid && action === TIMER_ACTION_UUID ? getTimerInspectorConfiguration : getInspectorConfiguration;
       const configuration = project(copyRunSettings(settings), platform);
       if (!bindingValid || (action !== RUN_ACTION_UUID && action !== TIMER_ACTION_UUID)) delete configuration.rememberRunningState;
+      if (configuration.diagnosticCode && (replacement || operation === 'canvas:script' || operation === 'canvas:script-result')) {
+        failure(failureCode, 'INSPECTOR_HYDRATION', operation);
+        return false;
+      }
       const protectedKeys = protectedFields();
       const code = configuration.diagnosticCode;
       const field = code?.startsWith('ARGS_') || code === 'INVALID_ARGUMENT' ? 'argsText'
@@ -129,11 +144,11 @@ export function createInspectorBridge({
           : code === 'INTERVAL_INVALID' ? 'intervalSeconds'
             : code === 'ACTION_ON_PRESS_INVALID' ? 'actionOnPress' : undefined;
       if (field && protectedKeys.has(field)) delete configuration.diagnosticCode;
-      onSettings(configuration, protectedKeys);
-      if (configuration.diagnosticCode) failure(configuration.diagnosticCode, 'INSPECTOR_HYDRATION');
+      onSettings(configuration, protectedKeys, { replacement });
+      if (configuration.diagnosticCode) failure(configuration.diagnosticCode, 'INSPECTOR_HYDRATION', operation);
       return true;
     } catch {
-      failure('STATE_SAVE_FAILED', 'INSPECTOR_HYDRATION');
+      failure(failureCode, 'INSPECTOR_HYDRATION', operation);
       return false;
     }
   }
@@ -149,14 +164,14 @@ export function createInspectorBridge({
     if (replyTimer !== undefined) clearTimer(replyTimer);
     const id = ++requestId;
     latestRequest = { id, type, active: true, versions: new Map(versions),
-      fields: type === 'canvas:script' ? [] : Object.keys(changes ?? {}) };
+      fields: type === 'canvas:edit' ? Object.keys(changes ?? {}) : [] };
     const version = connectionVersion;
     replyTimer = setTimer(() => {
       replyTimer = undefined;
       if (version === connectionVersion && latestRequest?.id === id) {
         latestRequest.active = false;
         observeConnection();
-        failure();
+        failure(type === 'canvas:import' ? 'JSON_IMPORT_UNCERTAIN' : 'STATE_SAVE_FAILED');
       }
     }, timeoutMs);
     const payload = { type, context, inspectorId, requestId: id };
@@ -173,7 +188,7 @@ export function createInspectorBridge({
       clearTimers();
       latestRequest.active = false;
       observeConnection();
-      failure();
+      failure(type === 'canvas:import' ? 'JSON_IMPORT_UNCERTAIN' : 'STATE_SAVE_FAILED');
     }
   }
 
@@ -188,6 +203,7 @@ export function createInspectorBridge({
   }
 
   function edit(changes, { immediate = false } = {}) {
+    if (latestRequest?.active && latestRequest.type === 'canvas:import') return false;
     let edit;
     const failEdit = code => failure(code, 'INSPECTOR_EDIT');
     // Check Timer metadata descriptors before JSON copying, without reading accessors.
@@ -257,7 +273,10 @@ export function createInspectorBridge({
       }
     }
     // Failed transports keep local control edits visible without promising another save.
-    if (transportFailed) return true;
+    if (transportFailed) {
+      failure('STATE_SAVE_FAILED', 'INSPECTOR_EDIT', 'canvas:edit');
+      return true;
+    }
     let changed = false;
     for (const [key, value] of Object.entries(edit)) {
       if ((key === 'themeColor' || key === 'intervalSeconds' || key === 'actionOnPress' || key === 'rememberRunningState') && dirtyValues.get(key) === value) continue;
@@ -287,8 +306,8 @@ export function createInspectorBridge({
         importSequence = payload.importSequence;
         if (latestRequest.active || pending || protectedFields().size > 0) return;
         if (payload.status === 'saved') {
-          if (hydrate(payload.settings)) onStatus('imported');
-        } else if (payload.status === 'error') failure('SCRIPT_IMPORT_FAILED', 'PLUGIN_REPLY');
+          if (hydrate(payload.settings, { operation: 'canvas:script-result' })) onStatus('imported');
+        } else if (payload.status === 'error') failure('SCRIPT_IMPORT_FAILED', 'PLUGIN_REPLY', 'canvas:script-result');
       }
       return;
     }
@@ -304,7 +323,7 @@ export function createInspectorBridge({
     replyTimer = undefined;
     if (payload.status === 'challenge' && request.type === 'canvas:hello' && typeof payload.token === 'string') {
       observeConnection();
-      if (!hydrate(payload.settings)) { observeConnection(); return; }
+      if (!hydrate(payload.settings, { operation: request.type })) { observeConnection(); return; }
       if (version !== connectionVersion) return;
       sendRequest('canvas:claim', undefined, payload.token);
       return;
@@ -314,12 +333,16 @@ export function createInspectorBridge({
       const stage = payload.status !== 'error' ? 'PLUGIN_REPLY'
         : !Object.hasOwn(payload, 'diagnosticStage') ? 'PLUGIN_STAGE_MISSING'
           : DIAGNOSTIC_STAGES.has(payload.diagnosticStage) ? payload.diagnosticStage : 'PLUGIN_STAGE_UNKNOWN';
-      failure(payload.status === 'error' ? payload.diagnosticCode : 'STATE_SAVE_FAILED', stage);
+      const code = payload.status === 'error' ? payload.diagnosticCode : 'STATE_SAVE_FAILED';
+      const importReason = SAFE_REASONS.has(code) && code.startsWith('JSON_IMPORT_');
+      failure(request.type === 'canvas:import' && !importReason ? 'JSON_IMPORT_UNCERTAIN' : code, stage);
       return;
     }
-    if (!['canvas:claim', 'canvas:edit', 'canvas:script'].includes(request.type)) { observeConnection(); failure('STATE_SAVE_FAILED', 'PLUGIN_REPLY'); return; }
+    if (!['canvas:claim', 'canvas:edit', 'canvas:script', 'canvas:import'].includes(request.type)) { observeConnection(); failure('STATE_SAVE_FAILED', 'PLUGIN_REPLY'); return; }
     let settings;
-    try { settings = copyRunSettings(payload.settings); } catch { observeConnection(); failure('STATE_SAVE_FAILED', 'INSPECTOR_HYDRATION'); return; }
+    try { settings = copyRunSettings(payload.settings); } catch {
+      observeConnection(); failure(request.type === 'canvas:import' ? 'JSON_IMPORT_UNCERTAIN' : 'STATE_SAVE_FAILED', 'INSPECTOR_HYDRATION'); return;
+    }
     if (request.type === 'canvas:claim' || request.type === 'canvas:script') {
       if (payload.scriptToken !== undefined) {
         if (typeof payload.scriptToken !== 'string' || !/^[a-f0-9]{32}$/.test(payload.scriptToken)
@@ -341,8 +364,13 @@ export function createInspectorBridge({
       ready = true;
       observeConnection();
     }
-    onStatus(protectedFields().size === 0 ? 'saved' : 'saving');
-    hydrate(settings);
+    // Registering a conversation link confirms no settings save and cannot dismiss its errors.
+    if (request.type === 'canvas:import') {
+      if (hydrate(settings, { replacement: true, operation: request.type })) onStatus('imported');
+    } else {
+      if (request.type !== 'canvas:script') onStatus(protectedFields().size === 0 ? 'saved' : 'saving');
+      hydrate(settings, { operation: request.type });
+    }
     if (version === connectionVersion && ready && pending && debounceTimer === undefined) flush();
     observeConnection();
   }
@@ -441,17 +469,24 @@ export function createInspectorBridge({
       };
       socket.onmessage = event => {
         if (version !== connectionVersion || !open) return;
-        try { receive(JSON.parse(event.data)); } catch { observeConnection(); failure(); }
+        try { receive(JSON.parse(event.data)); } catch {
+          observeConnection(); failure(latestRequest?.type === 'canvas:import' ? 'JSON_IMPORT_UNCERTAIN' : 'STATE_SAVE_FAILED');
+        }
       };
       socket.onerror = socket.onclose = () => {
-        if (version !== connectionVersion) return;
+        if (version !== connectionVersion || transportFailed) return;
+        const importing = latestRequest?.type === 'canvas:import'
+          && (latestRequest.active || latestRequest.diagnosticCode === 'JSON_IMPORT_UNCERTAIN');
+        const registering = latestRequest?.type === 'canvas:script'
+          && !pending && protectedFields().size === 0
+          && (latestRequest.active || latestRequest.diagnosticCode === 'SCRIPT_REGISTRATION_FAILED');
         open = false;
         ready = false;
         transportFailed = true;
         if (latestRequest) latestRequest.active = false;
         clearTimers();
         observeConnection();
-        failure();
+        failure(importing ? 'JSON_IMPORT_UNCERTAIN' : 'STATE_SAVE_FAILED', 'INSPECTOR_TRANSPORT', registering ? 'canvas:script' : null);
       };
     } catch {
       observeConnection();
@@ -469,6 +504,17 @@ export function createInspectorBridge({
     return open ? selectedToken : false;
   }
 
+  function importJson(path) {
+    if (!open || !ready || !bindingValid) { onStatus('import-unavailable'); return false; }
+    if (pending || protectedFields().size > 0 || latestRequest?.active) { onStatus('import-busy'); return false; }
+    if (typeof path !== 'string' || path.length > 8192 || !isAbsoluteExecutionPath(path, platform)) {
+      onStatus('import-path-invalid'); return false;
+    }
+    onStatus('importing');
+    sendRequest('canvas:import', { path });
+    return open;
+  }
+
   function openUrl(url) {
     // Only the fixed project link and ChatGPT prompt integration may open externally.
     if (!open || typeof url !== 'string' || url.length > 16000
@@ -478,5 +524,6 @@ export function createInspectorBridge({
     catch { return false; }
   }
 
-  return { connect, edit, flush, disconnect, hydrate, getConnectionState, beginScriptImport, openUrl };
+  return { connect, edit, flush, disconnect, hydrate, getConnectionState, beginScriptImport, openUrl,
+    importJson };
 }

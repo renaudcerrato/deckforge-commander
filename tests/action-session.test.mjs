@@ -9,6 +9,31 @@ import { assertSvgElement } from './helpers/svg-harness.mjs';
 const options = { timeout: 1_000 };
 const settings = { executable: '/explicit/program', args: ['literal'], runRequested: true };
 const execution = { executable: settings.executable, args: settings.args };
+
+for (const certain of [true, false]) {
+  test(`IMPORT-1 Stream explicit replacement stops unchanged execution with cleanup certainty=${certain}`, options, async () => {
+    // Arrange
+    const saved = [], h = harness({ saveResumeRequested(value) { saved.push(value); } }); await h.start(settings);
+    h.runs[0].stopResult = certain;
+    // Act
+    await h.session.stopForReplacement(); await h.session.applySettings(settings); await h.session.whenIdle();
+    await h.session.setConnected(false); await h.session.setConnected(true); await h.session.whenIdle();
+    // Assert
+    assert.equal(h.runs[0].stops, 1); assert.equal(h.runs.length, 1); assert.equal(h.session.getState().runRequested, false);
+    assert.equal(h.session.getState().cleanupBlocked, !certain); assert.equal(saved.at(-1), false);
+  });
+}
+test('IMPORT-1 Stream replacement consumes a pending launch even for unchanged configuration', options, async () => {
+  // Arrange
+  const gate = deferred(), entered = deferred();
+  const h = harness({ async onPresentation(kind) { if (kind === 'waiting') { entered.resolve(); await gate.promise; } } });
+  const starting = h.start(settings); await entered.promise;
+  // Act
+  const stopping = h.session.stopForReplacement(); gate.resolve(true); await Promise.all([starting, stopping]);
+  await h.session.applySettings(settings); await h.session.whenIdle();
+  // Assert
+  assert.deepEqual(h.runs, []); assert.equal(h.session.getState().runRequested, false);
+});
 // Callback records are self-contained OutputUpdate DTOs, never title envelopes.
 const update = name => parseOutputUpdate(`<svg>${name}</svg>`);
 const displayed = name => [['title', ''], ['image', update(name).image]];

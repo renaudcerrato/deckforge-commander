@@ -81,6 +81,13 @@
             <input id="themeColor" type="color" value="#606060" aria-label="Artwork theme color" />
         </sdpi-item>
     </section>
+    <section class="settings-section" aria-labelledby="import-heading">
+        <h2 id="import-heading">Import</h2>
+        <sdpi-item>
+            <small>Review the complete source before importing. Scripts run with your permissions and are not sandboxed. Maximum JSON size: 1 MiB.</small>
+            <sdpi-file id="import-file" accept=".json,application/json" label="Import JSON"></sdpi-file>
+        </sdpi-item>
+    </section>
     <p id="settings-status" role="status" aria-live="polite"></p>
     <footer class="project-footer">
         DeckForge Commander · <a id="github-project" href="https://github.com/renaudcerrato/deckforge-commander">GitHub ↗</a>

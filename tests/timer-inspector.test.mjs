@@ -10,8 +10,10 @@ import { getTimerInspectorConfiguration, validateTimerSettings, classifyTimerSet
 import { parseArguments } from '../src/core/arguments.mjs';
 
 const initial = { executable: '/synthetic/program', argsText: '', cwd: '', intervalSeconds: 60 };
-const intervalError = 'Enter whole seconds from 1 to 86400.';
-const pressError = 'Choose start / refresh or start / stop.';
+const intervalError = /seconds/i;
+const pressError = /Refresh.*Stop/i;
+const settingsError = /check.*settings/i;
+const saveError = /confirm.*save/i;
 const presets = [['1', '1s'], ['10', '10s'], ['30', '30s'], ['60', '1mn'], ['600', '10mn'], ['1800', '30mn'], ['3600', '1h']];
 const asset = name => readFileSync(new URL(`../git.renaudcerrato.deckforge.sdPlugin/ui/${name}`, import.meta.url), 'utf8');
 
@@ -50,7 +52,7 @@ function harness({ built = false, loading = false } = {}) {
   } else {
     bridge = createInspectorBridge({ inspectorId: 'synthetic-pi', createSocket: url => new Socket(url),
       setTimer: time.setTimer, clearTimer: time.clearTimer,
-      onSettings: (config, protectedFields) => controller.hydrate(config, protectedFields),
+      onSettings: (config, protectedFields, options) => controller.hydrate(config, protectedFields, options),
       onError(code, stage) { errors.push(code); controller.showError(code, stage); },
       onStatus: value => controller.showStatus(value),
       onConnectionState(snapshot) { states.push(snapshot); controller?.setActionBinding(snapshot); },
@@ -150,7 +152,7 @@ for (const built of [false, true]) for (const action of [RUN_ACTION_UUID, TIMER_
     h.ready({ ...initial, rememberRunningState: 'false' }, action);
     // Assert
     assert.equal(h.f.rememberRunningState.value, false);
-    assert.equal(h.f.status.textContent, 'Settings need correction.'); assert.deepEqual(h.edits(), []);
+    assert.match(h.f.status.textContent, settingsError); assert.deepEqual(h.edits(), []);
   });
   test(`${built ? 'built' : 'source'} ${action} invalid local remember value never sends an edit`, t => {
     // Arrange: valid stored settings cannot supply the local validation error.
@@ -159,7 +161,7 @@ for (const built of [false, true]) for (const action of [RUN_ACTION_UUID, TIMER_
     // Act
     h.f.rememberRunningState.value = 'not-a-boolean';
     // Assert
-    assert.equal(h.f.status.textContent, 'Settings need correction.'); assert.deepEqual(h.edits(), []);
+    assert.match(h.f.status.textContent, settingsError); assert.deepEqual(h.edits(), []);
   });
   test(`${built ? 'built' : 'source'} ${action} remember binding reset hides Run and rejects old acknowledgment`, t => {
     // Arrange
@@ -210,19 +212,19 @@ test('remember bridge rejects selected accessors without reading values or sendi
   const accepted = h.bridge.edit(changes, { immediate: true });
   // Assert
   assert.equal(accepted, false); assert.equal(calls, 0); assert.deepEqual(h.edits(), []);
-  assert.equal(h.f.status.textContent, 'Settings need correction.');
+  assert.match(h.f.status.textContent, settingsError);
 });
 for (const built of [false, true]) for (const [name, action] of [
   ['Stream', RUN_ACTION_UUID], ['Loop', TIMER_ACTION_UUID], ['Run', ONCE_ACTION_UUID],
 ]) for (const [label, diagnostics, expected] of [
-  ['recognized code and stage', { diagnosticCode: 'INVALID_SETTINGS', diagnosticStage: 'PLUGIN_REPLY' }, 'Settings need correction.'],
-  ['missing stage', { diagnosticCode: 'INVALID_SETTINGS' }, 'Settings need correction.'],
-  ['unknown stage', { diagnosticCode: 'INVALID_SETTINGS', diagnosticStage: 'unknown-stage' }, 'Settings need correction.'],
-  ['untrusted stage', { diagnosticCode: 'INVALID_SETTINGS', diagnosticStage: '<script>PRIVATE_STAGE</script>' }, 'Settings need correction.'],
-  ['missing code', { diagnosticStage: 'PLUGIN_REPLY' }, 'Settings could not be confirmed.'],
-  ['missing diagnostics', {}, 'Settings could not be confirmed.'],
-  ['unknown code', { diagnosticCode: 'UNKNOWN_CODE', diagnosticStage: 'PLUGIN_REPLY' }, 'Settings could not be confirmed.'],
-  ['untrusted diagnostics', { diagnosticCode: '<script>PRIVATE_CODE</script>', diagnosticStage: { private: 'PRIVATE_STAGE' } }, 'Settings could not be confirmed.'],
+  ['recognized code and stage', { diagnosticCode: 'INVALID_SETTINGS', diagnosticStage: 'PLUGIN_REPLY' }, settingsError],
+  ['missing stage', { diagnosticCode: 'INVALID_SETTINGS' }, settingsError],
+  ['unknown stage', { diagnosticCode: 'INVALID_SETTINGS', diagnosticStage: 'unknown-stage' }, settingsError],
+  ['untrusted stage', { diagnosticCode: 'INVALID_SETTINGS', diagnosticStage: '<script>PRIVATE_STAGE</script>' }, settingsError],
+  ['missing code', { diagnosticStage: 'PLUGIN_REPLY' }, saveError],
+  ['missing diagnostics', {}, saveError],
+  ['unknown code', { diagnosticCode: 'UNKNOWN_CODE', diagnosticStage: 'PLUGIN_REPLY' }, saveError],
+  ['untrusted diagnostics', { diagnosticCode: '<script>PRIVATE_CODE</script>', diagnosticStage: { private: 'PRIVATE_STAGE' } }, saveError],
 ]) {
   test(`${built ? 'built' : 'source'} ${name} shows fixed plain error for ${label}`, () => {
     // Arrange
@@ -232,7 +234,8 @@ for (const built of [false, true]) for (const [name, action] of [
     // Act
     h.reply({ ...request, type: 'canvas:reply', status: 'error', ...diagnostics });
     // Assert
-    assert.equal(h.f.status.textContent, expected);
+    assert.match(h.f.status.textContent, expected);
+    assert.equal(h.f.status.textContent.includes('PRIVATE'), false);
     assert.equal(h.f.argsText.value, 'local-edit');
     assert.equal(h.edits().length, 1);
     h.dispose();
@@ -464,6 +467,19 @@ for (const settings of [{ executable: initial.executable, argsText: '' }, { ...i
   });
 }
 
+test('local validation guidance explains whole-second limits and both press choices', () => {
+  // Arrange
+  const h = harness(); h.ready();
+  // Act
+  h.f.intervalPreset.value = 'custom'; h.f.intervalSeconds.value = '0';
+  const interval = h.f.status.textContent;
+  h.f.intervalSeconds.value = '60'; h.f.actionOnPress.value = 'invalid';
+  // Assert: check actionable content once, without binding precedence tests to full editorial sentences.
+  assert.match(interval, /whole.*seconds.*\b1\b.*\b86400\b/i);
+  assert.match(h.f.status.textContent, /Start\s*\/\s*Refresh.*Start\s*\/\s*Stop/i);
+  h.dispose();
+});
+
 for (const value of [0, -1, 86401, 1.5, '60', null]) {
   test(`present invalid stored interval ${JSON.stringify(value)} has fixed plaintext error and no guessed 60`, () => {
     // Arrange
@@ -472,7 +488,7 @@ for (const value of [0, -1, 86401, 1.5, '60', null]) {
     h.ready(settings); h.f.intervalPreset.value = 'custom';
     // Assert
     assert.equal(h.f.intervalSeconds.value, '');
-    assert.equal(h.f.status.textContent, intervalError);
+    assert.match(h.f.status.textContent, intervalError);
     assert.deepEqual(h.edits(), []);
     assert.equal(getTimerInspectorConfiguration(settings).intervalSeconds, undefined);
   });
@@ -510,7 +526,7 @@ for (const [index, value] of invalidText.entries()) {
     h.f.intervalSeconds.value = value; h.time.tick(200);
     // Assert
     assert.deepEqual(h.edits(), []);
-    assert.equal(h.f.status.textContent, intervalError);
+    assert.match(h.f.status.textContent, intervalError);
     assert.equal(h.time.timers.size, 0);
   });
 }
@@ -523,7 +539,7 @@ for (const [index, value] of ['60', 0, -1, 86401, 0.5, NaN, Infinity, -Infinity,
     const accepted = h.bridge.edit({ intervalSeconds: value }, { immediate: true });
     // Assert
     assert.equal(accepted, false); assert.deepEqual(h.edits(), []);
-    assert.equal(h.errors.at(-1), 'INTERVAL_INVALID'); assert.equal(h.f.status.textContent, intervalError);
+    assert.equal(h.errors.at(-1), 'INTERVAL_INVALID'); assert.match(h.f.status.textContent, intervalError);
   });
 }
 
@@ -660,7 +676,7 @@ for (const recovery of ['preset', 'same custom']) {
     if (recovery === 'preset') h.f.intervalPreset.value = '30'; else h.f.intervalSeconds.value = '30';
     h.time.tick(200);
     // Assert
-    assert.equal(error, intervalError); assert.equal(text, '<synthetic-invalid>');
+    assert.match(error, intervalError); assert.equal(text, '<synthetic-invalid>');
     assert.equal(h.f.status.textContent, ''); assert.equal(h.edits().length, count);
   });
 }
@@ -687,7 +703,7 @@ test('Timer timeout ignores late reply and disposal cancels interval debounce an
   const status = h.f.status.textContent; h.f.intervalSeconds.value = '19'; const count = h.edits().length;
   h.dispose(); h.f.intervalSeconds.value = '20'; h.time.tick(200);
   // Assert
-  assert.equal(status, 'Settings could not be confirmed.'); assert.equal(h.edits().length, count);
+  assert.match(status, saveError); assert.equal(h.edits().length, count);
   assert.equal(h.time.timers.size, 0); assert.equal(h.sockets[0].closed, true);
 });
 
@@ -710,7 +726,8 @@ test('malformed Timer legacy args remain intact with fixed diagnosis and no gues
   // Act
   h.ready(settings);
   // Assert
-  assert.equal(h.f.argsText.value, undefined); assert.equal(h.f.status.textContent, 'Replace the invalid legacy arguments.');
+  assert.equal(h.f.argsText.value, undefined); assert.match(h.f.status.textContent, /arguments/i);
+  assert.equal(h.f.status.textContent.includes('SYNTHETIC_PRIVATE_INVALID'), false);
   assert.equal(settings.args, 'SYNTHETIC_PRIVATE_INVALID'); assert.deepEqual(h.edits(), []);
 });
 
@@ -728,7 +745,7 @@ test(`Loop ${built ? 'built entry' : 'source bridge'} edits and validation send 
   assert.ok(Number.isSafeInteger(edit.requestId) && edit.requestId > handshake.requestId);
   assert.equal(edit.context, handshake.context); assert.equal(edit.inspectorId, handshake.inspectorId);
   assert.deepEqual(edit.changes, { intervalSeconds: 12345 });
-  assert.equal(h.sockets[0].sent.length, count); assert.equal(h.f.status.textContent, intervalError);
+  assert.equal(h.sockets[0].sent.length, count); assert.match(h.f.status.textContent, intervalError);
   assert.deepEqual(h.sockets[0].sent.filter(message => message.payload?.type === 'canvas:trace'), []);
   assert.deepEqual(h.sockets[0].sent.filter(message => message.event === 'sendToPlugin').map(message => message.payload.type), ['canvas:hello', 'canvas:claim', 'canvas:edit']);
   assert.equal(JSON.stringify(h.sockets[0].sent).includes('PRIVATE'), false);
@@ -915,16 +932,16 @@ test('real Timer adapter receives no invalid client edits; stale key claim canno
   await b.idle();
   // Assert
   await b.advance(100000); assert.deepEqual(b.writes, []); assert.deepEqual(b.launches, []);
-  assert.equal(invalidStatus, intervalError);
+  assert.match(invalidStatus, intervalError);
   assert.equal(h.f.intervalPreset.value, '30'); assert.equal(h.f.intervalSeconds.value, '30'); assert.equal(h.f.status.textContent, '');
 });
 
 // Repair regression objective: local validity may remove its overlay, but only
 // a correlated bridge acknowledgment can confirm a previously unconfirmed save.
 const saveFailures = [
-  ['timeout', 'Settings could not be confirmed.'],
-  ['STATE_SAVE_FAILED', 'Settings could not be confirmed.'],
-  ['INVALID_SETTINGS', 'Settings need correction.'],
+  ['timeout', saveError],
+  ['STATE_SAVE_FAILED', saveError],
+  ['INVALID_SETTINGS', settingsError],
 ];
 function failSave(h, failure, request = h.last()) {
   if (failure === 'timeout') h.time.tick(15000);
@@ -978,7 +995,7 @@ for (const built of [false, true]) {
       // Act
       h.ready(settings);
       // Assert
-      assert.equal(h.f.actionOnPress.value, ''); assert.equal(h.f.status.textContent, pressError);
+      assert.equal(h.f.actionOnPress.value, ''); assert.match(h.f.status.textContent, pressError);
       assert.deepEqual(h.edits(), []); assert.deepEqual(settings, original);
       assert.equal(getTimerInspectorConfiguration(settings).actionOnPress, undefined);
       h.dispose();
@@ -991,7 +1008,7 @@ for (const built of [false, true]) {
       // Act
       h.f.actionOnPress.value = policy; h.time.tick(200);
       // Assert
-      assert.equal(h.f.status.textContent, pressError); assert.deepEqual(h.edits(), []);
+      assert.match(h.f.status.textContent, pressError); assert.deepEqual(h.edits(), []);
       assert.equal(h.time.timers.size, 0); h.dispose();
     });
   }
@@ -1004,7 +1021,7 @@ for (const built of [false, true]) {
       h.f.actionOnPress.value = 'invalid'; const overlay = h.f.status.textContent;
       h.f.actionOnPress.value = 'stop'; h.time.tick(200);
       // Assert
-      assert.equal(failed, expected); assert.equal(overlay, pressError); assert.equal(h.f.status.textContent, expected);
+      assert.match(failed, expected); assert.match(overlay, pressError); assert.equal(h.f.status.textContent, failed);
       assert.deepEqual(request.changes, { actionOnPress: 'stop' }); assert.equal(h.edits().length, 1);
       assert.equal(h.time.timers.size, 0); h.dispose();
     });
@@ -1037,7 +1054,7 @@ for (const built of [false, true]) {
     h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, actionOnPress: 'stop' } });
     const afterAck = [h.f.actionOnPress.value, h.f.status.textContent]; h.f.actionOnPress.value = 'stop';
     // Assert
-    assert.equal(firstOverlay, pressError); assert.equal(pending, 'Saving…'); assert.deepEqual(afterAck, ['invalid', pressError]);
+    assert.match(firstOverlay, pressError); assert.equal(pending, 'Saving…'); assert.deepEqual(afterAck, ['invalid', firstOverlay]);
     assert.equal(h.f.status.textContent, ''); assert.equal(h.edits().length, 1); h.dispose();
   });
   test(`${built ? 'built' : 'source'} interval overlay outranks policy overlay without discarding failed-save diagnosis`, () => {
@@ -1048,8 +1065,8 @@ for (const built of [false, true]) {
     const both = h.f.status.textContent; h.f.intervalSeconds.value = '60'; const policyOnly = h.f.status.textContent;
     h.f.actionOnPress.value = 'stop';
     // Assert
-    assert.equal(both, intervalError); assert.equal(policyOnly, pressError);
-    assert.equal(h.f.status.textContent, 'Settings could not be confirmed.'); assert.equal(h.edits().length, 1); h.dispose();
+    assert.match(both, intervalError); assert.match(policyOnly, pressError);
+    assert.match(h.f.status.textContent, saveError); assert.equal(h.edits().length, 1); h.dispose();
   });
   for (const action of [RUN_ACTION_UUID, 'unknown']) {
     test(`${built ? 'built' : 'source'} ${action} hides and ignores programmatic press selection`, () => {
@@ -1128,7 +1145,7 @@ for (const [index, value] of ['', 'Refresh', 'STOP', ' stop', 1, true, null, new
     const accepted = h.bridge.edit({ actionOnPress: value }, { immediate: true });
     // Assert
     assert.equal(accepted, false); assert.deepEqual(h.edits(), []); assert.equal(h.errors.at(-1), 'ACTION_ON_PRESS_INVALID');
-    assert.equal(h.f.status.textContent, pressError); h.dispose();
+    assert.match(h.f.status.textContent, pressError); h.dispose();
   });
 }
 test('press edit descriptors reject accessors and hostile proxy without getter execution or raw disclosure', () => {
@@ -1245,7 +1262,7 @@ for (const built of [false, true]) {
     h.f.actionOnPress.value = 'STOP'; h.time.tick(200); await b.deliver();
     // Assert
     await b.advance(100000); assert.deepEqual(b.writes, []); assert.deepEqual(b.launches, []);
-    assert.equal(h.f.status.textContent, pressError);
+    assert.match(h.f.status.textContent, pressError);
   });
 }
 
@@ -1261,8 +1278,8 @@ for (const built of [false, true]) for (const [failure, expected] of saveFailure
       h.f.intervalSeconds.value = 'invalid-local'; const overlay = h.f.status.textContent;
       const before = h.edits().length; recoverLocalInterval(h, recovery, seconds); h.time.tick(200);
       // Assert
-      assert.equal(originalError, expected); assert.equal(overlay, intervalError);
-      assert.equal(h.f.status.textContent, expected); assert.equal(h.edits().length, before);
+      assert.match(originalError, expected); assert.match(overlay, intervalError);
+      assert.equal(h.f.status.textContent, originalError); assert.equal(h.edits().length, before);
       assert.deepEqual(request.changes, { intervalSeconds: seconds });
       if (recovery === 'same preset') assert.equal(h.f.intervalPreset.value, String(seconds));
       else assert.equal(h.f.intervalSeconds.value, String(seconds));
@@ -1285,7 +1302,7 @@ for (const built of [false, true]) for (const recovery of ['same custom', 'same 
     h.time.tick(200); const count = h.edits().length;
     h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, intervalSeconds: seconds } });
     // Assert
-    assert.equal(overlay, intervalError); assert.equal(pending, 'Saving…');
+    assert.match(overlay, intervalError); assert.equal(pending, 'Saving…');
     assert.equal(count, 1); assert.equal(h.edits().length, count); assert.equal(h.f.status.textContent, '');
     assert.equal(h.time.timers.size, 0);
     h.dispose();
@@ -1300,7 +1317,7 @@ for (const built of [false, true]) for (const recovery of ['same custom', 'same 
     h.f.intervalSeconds.value = 'invalid-local'; const overlay = h.f.status.textContent;
     recoverLocalInterval(h, recovery, 30); h.time.tick(200);
     // Assert
-    assert.equal(overlay, intervalError); assert.equal(h.f.status.textContent, '');
+    assert.match(overlay, intervalError); assert.equal(h.f.status.textContent, '');
     assert.deepEqual(h.edits(), []);
     if (recovery === 'same preset') {
       assert.equal(h.f.intervalPreset.value, '30'); assert.equal(h.f.customInterval.hidden, true);
@@ -1330,7 +1347,7 @@ for (const built of [false, true]) for (const [failure, expected] of saveFailure
     h.reply(saved); const confirmed = h.f.status.textContent;
     h.reply({ ...old, type: 'canvas:reply', status: 'error', diagnosticCode: 'INVALID_SETTINGS' });
     // Assert
-    assert.equal(previousError, expected); assert.equal(beforeSend, 'Saving…');
+    assert.match(previousError, expected); assert.equal(beforeSend, 'Saving…');
     assert.deepEqual(current.changes, { intervalSeconds: 19 }); assert.equal(h.edits().length, 2);
     assert.deepEqual(unconfirmed, Array.from({ length: 4 }, () => ['Saving…', '19']));
     assert.equal(confirmed, ''); assert.equal(h.f.status.textContent, ''); assert.equal(h.f.intervalSeconds.value, '19');
@@ -1350,15 +1367,15 @@ for (const built of [false, true]) {
     const overlay = h.f.status.textContent, invalidText = h.f.intervalSeconds.value;
     h.f.intervalSeconds.value = '17'; h.time.tick(200);
     // Assert
-    assert.equal(overlay, intervalError); assert.equal(invalidText, 'invalid-local');
+    assert.match(overlay, intervalError); assert.equal(invalidText, 'invalid-local');
     assert.equal(h.f.status.textContent, ''); assert.equal(h.edits().length, 1); assert.equal(h.time.timers.size, 0);
     h.dispose();
   });
 }
 
 for (const built of [false, true]) for (const [field, text, code, expected] of [
-  ['executable', '/synthetic/new-program', 'INVALID_EXECUTABLE', 'Choose an absolute executable path.'],
-  ['argsText', '"unterminated', 'ARGS_TEXT_INVALID', 'Check argument quotes and escapes.'],
+  ['executable', '/synthetic/new-program', 'INVALID_EXECUTABLE', /program.*full path/i],
+  ['argsText', '"unterminated', 'ARGS_TEXT_INVALID', /quotes.*escapes.*Arguments/i],
 ]) {
   test(`${built ? 'built' : 'source'} common ${field} save diagnosis survives local interval correction and Custom selection`, () => {
     // Arrange
@@ -1370,8 +1387,8 @@ for (const built of [false, true]) for (const [field, text, code, expected] of [
     h.f.intervalSeconds.value = '60'; const corrected = h.f.status.textContent;
     h.f.intervalPreset.value = 'custom'; h.time.tick(200);
     // Assert
-    assert.deepEqual(request.changes, { [field]: text }); assert.equal(overlay, intervalError);
-    assert.equal(corrected, expected); assert.equal(h.f.status.textContent, expected);
+    assert.deepEqual(request.changes, { [field]: text }); assert.match(overlay, intervalError);
+    assert.match(corrected, expected); assert.equal(h.f.status.textContent, corrected);
     assert.equal(h.edits().length, 1); assert.equal(h.f[field].value, text); assert.equal(h.time.timers.size, 0);
     h.dispose();
   });
@@ -1421,5 +1438,88 @@ for (const [failure] of saveFailures) for (const action of [RUN_ACTION_UUID, TIM
     assert.deepEqual(h.edits(), []); assert.equal(oldSocket.closed, true); assert.equal(h.sockets.length, 2);
     assert.equal(h.time.timers.size, 0);
     h.dispose();
+  });
+}
+
+// STATUS1: exercise source and generated status ownership through real bridge outcomes.
+for (const built of [false, true]) for (const field of ['intervalSeconds', 'actionOnPress']) {
+  test(`STATUS1 ${built ? 'built' : 'source'} ${field} overlay retains file failure and only confirmed import replaces the draft`, t => {
+    // Arrange
+    const h = harness({ built }); t.after(h.dispose); h.ready();
+    h.f.intervalPreset.value = 'custom'; h.f[field].value = 'invalid';
+    const overlay = h.f.status.textContent;
+    const select = () => built ? h.f.importFile.value = '/synthetic/PRIVATE.json' : h.bridge.importJson('/synthetic/PRIVATE.json');
+    // Act: invalid local text masks the failed import, without deleting its diagnosis.
+    select(); const progressOverlay = h.f.status.textContent;
+    h.reply({ ...h.last(), type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_INVALID' });
+    const failedOverlay = h.f.status.textContent;
+    h.f[field].value = field === 'intervalSeconds' ? '60' : 'refresh';
+    const revealed = h.f.status.textContent;
+    h.f[field].value = 'invalid'; select();
+    const pendingDraft = h.f[field].value;
+    h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings: { ...initial, intervalSeconds: 10, actionOnPress: 'stop' } });
+    // Assert: no local correction or selection is mistaken for a successful replacement.
+    assert.equal(progressOverlay, overlay); assert.equal(failedOverlay, overlay); assert.equal(pendingDraft, 'invalid');
+    assert.match(revealed, /JSON file.*1 MiB/i); assert.doesNotMatch(revealed, /whole number|Start \/ Refresh/);
+    assert.equal(h.f.intervalSeconds.value, '10'); assert.equal(h.f.actionOnPress.value, 'stop');
+    assert.match(h.f.status.textContent, /imported.*press.*key/i); assert.deepEqual(h.edits(), []);
+  });
+
+  test(`STATUS1 ${built ? 'built' : 'source'} ${field} correction cannot resurrect retired import success`, t => {
+    // Arrange
+    const h = harness({ built }); t.after(h.dispose); h.ready();
+    if (built) h.f.importFile.value = '/synthetic/input.json'; else h.bridge.importJson('/synthetic/input.json');
+    h.reply({ ...h.last(), type: 'canvas:reply', status: 'saved', settings: initial });
+    const imported = h.f.status.textContent;
+    // Act: these local presentation/validation actions do not send a configuration save.
+    h.f.intervalPreset.value = 'custom'; h.f[field].value = 'invalid';
+    const invalid = h.f.status.textContent;
+    h.f[field].value = field === 'intervalSeconds' ? '60' : 'refresh';
+    h.f.intervalPreset.value = 'custom'; h.time.tick(200);
+    // Assert
+    assert.match(imported, /imported/i); assert.notEqual(invalid, ''); assert.notEqual(invalid, imported);
+    assert.equal(h.f.status.textContent, ''); assert.deepEqual(h.edits(), []);
+  });
+}
+
+for (const phase of ['saving', 'importing', 'failed', 'invalid draft']) {
+  test(`STATUS1 built ChatGPT fallback notice cannot overwrite ${phase}`, t => {
+    // Arrange: absent crypto forces the real fallback notice; socket/browser remain faked.
+    const h = harness({ built: true }); t.after(h.dispose); h.ready();
+    if (phase === 'saving') h.f.title.value = 'pending';
+    else if (phase === 'invalid draft') { h.f.intervalPreset.value = 'custom'; h.f.intervalSeconds.value = '0'; }
+    else {
+      h.f.importFile.value = '/synthetic/input.json';
+      if (phase === 'failed') h.reply({ ...h.last(), type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_READ_FAILED' });
+    }
+    const status = h.f.status.textContent;
+    // Act
+    h.f.askChatgpt.dispatch('click');
+    h.f.actionOnPress.value = 'refresh'; // A later render must not reveal the lower-priority notice.
+    // Assert
+    assert.notEqual(status, ''); assert.equal(h.f.status.textContent, status);
+    assert.equal(h.sockets[0].sent.some(message => message.event === 'openUrl'), true);
+  });
+}
+
+for (const failed of [false, true]) {
+  test(`STATUS1 built browser failure ${failed ? 'preserves unresolved import error' : 'retires old import success permanently'}`, t => {
+    // Arrange
+    const h = harness({ built: true }); t.after(h.dispose); h.ready();
+    h.f.importFile.value = '/synthetic/input.json';
+    h.reply({ ...h.last(), type: 'canvas:reply', status: failed ? 'error' : 'saved', settings: initial, diagnosticCode: 'JSON_IMPORT_WRITE_FAILED' });
+    const previous = h.f.status.textContent, socket = h.sockets[0], send = socket.send;
+    socket.send = function(text) {
+      if (JSON.parse(text).event === 'openUrl') throw Error('PRIVATE_BROWSER_TOKEN');
+      send.call(this, text);
+    };
+    // Act
+    h.f.askChatgpt.dispatch('click');
+    const afterClick = h.f.status.textContent;
+    h.f.intervalPreset.value = 'custom';
+    // Assert
+    if (failed) { assert.equal(afterClick, previous); assert.equal(h.f.status.textContent, previous); }
+    else { assert.match(afterClick, /browser.*try.*ChatGPT/i); assert.equal(h.f.status.textContent, ''); }
+    assert.doesNotMatch(afterClick, /PRIVATE|script imported/i);
   });
 }

@@ -38,7 +38,7 @@ function harness({ built = false, loading = false } = {}) {
   } else {
     bridge = createInspectorBridge({ inspectorId: 'synthetic-pi', createSocket: url => new Socket(url),
       setTimer: time.setTimer, clearTimer: time.clearTimer,
-      onSettings: (config, protectedFields) => controller.hydrate(config, protectedFields),
+      onSettings: (config, protectedFields, options) => controller.hydrate(config, protectedFields, options),
       onError(code, stage) { errors.push(code); controller.showError(code, stage); }, onStatus: value => controller.showStatus(value),
       onConnectionState: state => controller?.setActionBinding(state),
     });
@@ -117,7 +117,8 @@ for (const built of [false, true]) {
       h.ready({ ...initial, argsText: 'next-binding' }, ONCE_ACTION_UUID, 'next-key');
       h.time.advance(200);
       // Assert: valid typing cannot promise Saving when transport can no longer confirm it.
-      assert.deepEqual(failed, { status: 'Settings could not be confirmed.', sent: before, timers: 0 });
+      assert.match(failed.status, /confirm.*save/i);
+      assert.deepEqual({ sent: failed.sent, timers: failed.timers }, { sent: before, timers: 0 });
       assert.deepEqual(afterTimeout, failed);
       assert.equal(h.f.argsText.value, 'next-binding'); assert.deepEqual(h.edits(), []);
       assert.equal(JSON.stringify(h.sockets[1].sent).includes('PRIVATE_'), false);
@@ -137,7 +138,7 @@ for (const sameContext of [false, true]) {
     const values = [h.f.executable.value, h.f.argsText.value, h.f.cwd.value, h.f.title.value];
     // Assert: B's fixed diagnosis survives without A data, hydration writes or draft transfer.
     assert.equal(values.some(value => typeof value === 'string' && value.includes('PRIVATE_A')), false);
-    assert.equal(h.f.status.textContent, 'Settings could not be confirmed.');
+    assert.match(h.f.status.textContent, /confirm.*save/i);
     assert.equal(h.f.timerControls.hidden, true); assert.equal(oldSocket.closed, true);
     assert.equal(h.sockets.length, 1); assert.equal(h.time.timers.size, 0);
     assert.deepEqual(oldSocket.sent, []);
@@ -322,7 +323,8 @@ test('Run malformed legacy argv yields only fixed plaintext diagnosis with no hy
   // Act
   h.ready(settings);
   // Assert
-  assert.equal(h.f.argsText.value, undefined); assert.equal(h.f.status.textContent, 'Replace the invalid legacy arguments.');
+  assert.equal(h.f.argsText.value, undefined); assert.match(h.f.status.textContent, /arguments/i);
+  assert.equal(h.f.status.textContent.includes('SYNTHETIC_PRIVATE_INVALID'), false);
   assert.deepEqual(h.edits(), []); assert.equal(settings.args, 'SYNTHETIC_PRIVATE_INVALID'); h.dispose();
 });
 test('Run early picker/text edits remain protected through initial host/challenge/claim hydration', () => {
@@ -426,7 +428,7 @@ test('Run save timeout remains unconfirmed despite a late reply and dispose canc
   h.time.advance(15000); h.reply({ ...request, type: 'canvas:reply', status: 'saved', settings: { ...initial, argsText: 'local' } });
   const status = h.f.status.textContent; h.f.argsText.value = 'pending'; h.dispose(); h.f.argsText.value = 'disposed'; h.time.advance(200);
   // Assert
-  assert.equal(status, 'Settings could not be confirmed.'); assert.equal(h.edits().length, 1);
+  assert.match(status, /confirm.*save/i); assert.equal(h.edits().length, 1);
   assert.equal(h.time.timers.size, 0); assert.equal(h.sockets[0].closed, true);
 });
 test('built Run callback before DOM readiness still uses one replaced socket and common autosave only', () => {
@@ -439,3 +441,25 @@ test('built Run callback before DOM readiness still uses one replaced socket and
   assert.equal(h.chained(), 0); assert.equal(h.sockets.length, 1); assert.equal(h.f.timerControls.hidden, true);
   assert.deepEqual(h.edits().map(message => message.payload.changes), [{ argsText: 'literal' }]); assert.equal(h.time.timers.size, 0);
 });
+
+for (const built of [false, true]) {
+  test(`STATUS1 ${built ? 'built' : 'source'} Run title save retires import success and rejects stale import outcomes`, t => {
+    // Arrange
+    const h = harness({ built }); t.after(h.dispose); h.ready();
+    if (built) h.f.importFile.value = '/synthetic/input.json'; else h.bridge.importJson('/synthetic/input.json');
+    const imported = h.last();
+    h.reply({ ...imported, type: 'canvas:reply', status: 'saved', settings: initial });
+    const success = h.f.status.textContent;
+    // Act
+    h.f.title.value = 'Status check'; const saving = h.f.status.textContent;
+    h.time.advance(200); const save = h.last();
+    h.reply({ ...imported, type: 'canvas:reply', status: 'error', diagnosticCode: 'JSON_IMPORT_INVALID' });
+    const stale = h.f.status.textContent;
+    h.reply({ ...save, type: 'canvas:reply', status: 'saved', settings: { ...initial, title: 'Status check' } });
+    h.f.title.value = 'Status check';
+    // Assert
+    assert.match(success, /imported.*press.*key/i); assert.match(saving, /Saving/); assert.equal(stale, saving);
+    assert.doesNotMatch(h.f.status.textContent, /imported/i); assert.equal(h.f.title.value, 'Status check');
+    assert.equal(h.f.timerControls.hidden, true);
+  });
+}

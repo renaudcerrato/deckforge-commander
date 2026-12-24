@@ -19,6 +19,7 @@ export interface OnceSession {
 	/** Short release requests one attempt; busy taps are consumed and holds stop without launching. */
 	keyUp(): Promise<void>;
 	applySettings(settings: unknown): Promise<void>;
+	stopForReplacement(): Promise<void>;
 	/** Cancel a pending start; an owned child may finish hidden, retaining its outcome. */
 	disappear(): Promise<void>;
 	setConnected(connected: boolean): Promise<void>;

@@ -9,6 +9,24 @@ import { loadAdapterCode, createAdapterLoader } from './helpers/adapter-harness.
 import { svgElements, assertSvgElement, assertPaddedClip, assertKeyFrame, assertRingContentClip, assertSetupWarning, assertSvgCanvas, assertFixedError } from './helpers/svg-harness.mjs';
 
 // Objective: independent SVG fixtures accept equivalent spelling, reject lost safety/content.
+for (const [label, html, valid] of [
+   ['direct import control', inspectorTestMarkup, true],
+   ['missing picker', inspectorTestMarkup.replace(/<sdpi-file id="import-file"[^>]*><\/sdpi-file>/, ''), false],
+  ['non-file picker', inspectorTestMarkup.replace('<sdpi-file id="import-file" accept=".json,application/json" label="Import JSON"></sdpi-file>', '<input id="import-file" type="file" />'), false],
+   ['obsolete confirmation', inspectorTestMarkup.replace('</body>', '<button id="import-replace">Replace</button></body>'), false],
+   ['obsolete preview', inspectorTestMarkup.replace('</body>', '<section id="import-preview" hidden></section></body>'), false],
+   ['missing source warning', inspectorTestMarkup.replace(/<small>Review the complete source[\s\S]*?<\/small>/, ''), false],
+]) {
+   test(`IMPORT-2 markup contract ${valid ? 'accepts' : 'rejects'} ${label}`, () => {
+    // Arrange
+    const input = html;
+    // Act
+    const verify = () => assertInspectorMarkup(input);
+    // Assert
+    if (valid) assert.doesNotThrow(verify); else assert.throws(verify, assert.AssertionError);
+  });
+}
+
 for (const [label, dimensions, valid] of [
   ['equivalent numeric spelling', "height='144.0' viewBox='0,0,144,144' width='1.44e2'", true],
   ['wrong width', "width='143' height='144' viewBox='0 0 144 144'", false],

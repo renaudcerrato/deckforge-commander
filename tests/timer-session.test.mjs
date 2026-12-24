@@ -8,6 +8,38 @@ import { assertSvgElement } from './helpers/svg-harness.mjs';
 
 const options = { timeout: 3000 };
 const base = { executable: '/synthetic/program.sh', argsText: '', intervalSeconds: 5 };
+
+for (const certain of [true, false]) {
+  test(`IMPORT-1 Loop unchanged replacement stops active execution with certainty=${certain}`, options, async () => {
+    // Arrange
+    const h = harness(); await h.appear(); await h.tap(); h.runs[0].stopResult = certain;
+    // Act
+    await h.session.stopForReplacement(); await h.session.applySettings(h.coordinator.getSettings()); await h.advance(100000);
+    // Assert
+    assert.equal(h.runs[0].stops, 1); assert.equal(h.runs.length, 1); assert.equal(h.session.getState().dueMs, undefined);
+    assert.equal(h.session.getState().cleanupBlocked, !certain); assert.equal(h.coordinator.getSettings().resumeRequested, false);
+  });
+}
+test('IMPORT-1 Loop replacement consumes a waiting deadline with identical configuration and no catch-up', options, async () => {
+  // Arrange
+  const h = harness(); await h.appear(); await h.tap(); await h.finish(); const due = h.session.getState().dueMs;
+  // Act
+  await h.session.stopForReplacement(); await h.session.applySettings(h.coordinator.getSettings()); await h.advance(100000);
+  await h.session.disappear(); await h.appear(h.coordinator.getSettings());
+  // Assert
+  assert.equal(due, 5000); assert.equal(h.session.getState().dueMs, undefined); assert.equal(h.runs.length, 1);
+  assert.equal(h.coordinator.getSettings().resumeRequested, false);
+});
+test('IMPORT-1 Loop replacement cancels a pending launch before configuration confirmation', options, async () => {
+  // Arrange
+  const gate = deferred(), entered = deferred();
+  const h = harness({ presentation(kind) { if (kind === 'waiting') { entered.resolve(); return gate.promise; } } });
+  await h.appear(); const starting = h.tap(); await entered.promise;
+  // Act
+  const stopping = h.session.stopForReplacement(); gate.resolve(); await Promise.all([starting, stopping]); await h.advance(100000);
+  // Assert
+  assert.deepEqual(h.runs, []); assert.equal(h.session.getState().dueMs, undefined); assert.equal(h.coordinator.getSettings().resumeRequested, false);
+});
 const policySettings = policy => ({ ...base, ...(policy === undefined ? {} : { actionOnPress: policy }) });
 const success = { status: 'success' };
 const ordinaryError = 'Program exited unsuccessfully.';
