@@ -8,6 +8,29 @@ import { assertSvgElement } from './helpers/svg-harness.mjs';
 
 const options = { timeout: 3000 };
 const base = { executable: '/synthetic/report.PY', argsText: '' };
+
+for (const certain of [true, false]) {
+  test(`IMPORT-1 Run unchanged replacement stops active execution with certainty=${certain}`, options, async () => {
+    // Arrange
+    const h = harness(); await h.appear(); await h.tap(); h.runs[0].stopResult = certain;
+    // Act
+    await h.session.stopForReplacement(); await h.session.applySettings(base); await h.advance(100000);
+    await h.session.setConnected(false); await h.session.setConnected(true); await h.session.whenIdle();
+    // Assert
+    assert.equal(h.runs[0].stops, 1); assert.equal(h.runs.length, 1); assert.equal(h.session.getState().cleanupBlocked, !certain);
+    assert.equal(Object.hasOwn(h.coordinator.getSettings(), 'resumeRequested'), false);
+  });
+}
+test('IMPORT-1 Run replacement consumes pending launch even with identical configuration', options, async () => {
+  // Arrange
+  const gate = deferred(), entered = deferred();
+  const h = harness({ presentation(kind) { if (kind === 'loading') { entered.resolve(); return gate.promise; } } }); await h.appear();
+  const starting = h.tap(); await entered.promise;
+  // Act
+  const stopping = h.session.stopForReplacement(); gate.resolve(); await Promise.all([starting, stopping]); await h.advance(100000);
+  // Assert
+  assert.deepEqual(h.runs, []); assert.deepEqual(h.writes, []);
+});
 const success = { status: 'success' };
 const ordinary = 'Program exited unsuccessfully.';
 const images = h => h.events.filter(event => event[0] === 'image').map(event => event[1]);

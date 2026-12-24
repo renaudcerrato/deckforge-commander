@@ -3,20 +3,35 @@ import { DEFAULT_THEME_COLOR, normalizeThemeColor, resolveThemeColor } from '../
 import { MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS } from '../core/timer-settings.mjs';
 import { getReadyTitle } from '../core/key-layout.mjs';
 
+const IMPORT_BUSY = 'Wait for the current save or import to finish, then select the file again.';
 const REASONS = new Map([
-  ['INVALID_EXECUTABLE', 'Choose an absolute executable path.'],
-  ['INVALID_CWD', 'Use an absolute working directory.'],
-  ['ARGS_TEXT_INVALID', 'Check argument quotes and escapes.'],
-  ['ARGS_JSON_INVALID', 'Replace the invalid legacy arguments.'],
-  ['ARGS_NOT_ARRAY', 'Replace the invalid legacy arguments.'],
-  ['INVALID_ARGUMENT', 'Replace the invalid legacy arguments.'],
-  ['INVALID_SETTINGS', 'Settings need correction.'],
-  ['STATE_SAVE_FAILED', 'Settings could not be confirmed.'],
-  ['THEME_COLOR_INVALID', 'Choose a six-digit hex theme color.'],
-  ['INTERVAL_INVALID', 'Enter whole seconds from 1 to 86400.'],
-  ['ACTION_ON_PRESS_INVALID', 'Choose start / refresh or start / stop.'],
-  ['TITLE_INVALID', 'Use a title of at most 8192 characters without NUL.'],
-  ['SCRIPT_IMPORT_FAILED', 'Script import could not be confirmed. Check the key’s settings before trying the import URL again, or save the script locally.'],
+  ['INVALID_EXECUTABLE', 'Choose a program using its full path.'],
+  ['INVALID_CWD', 'Use a full folder path for the working directory.'],
+  ['ARGS_TEXT_INVALID', 'Check the quotes and escapes in Arguments.'],
+  ['ARGS_JSON_INVALID', 'Enter valid arguments in Arguments.'],
+  ['ARGS_NOT_ARRAY', 'Enter valid arguments in Arguments.'],
+  ['INVALID_ARGUMENT', 'Enter valid arguments in Arguments.'],
+  ['INVALID_SETTINGS', 'Check this key’s settings.'],
+  ['STATE_SAVE_FAILED', 'Couldn’t confirm the save. Reopen this key’s settings to check them.'],
+  ['THEME_COLOR_INVALID', 'Choose a six-digit hex color, such as #969696.'],
+  ['INTERVAL_INVALID', 'Enter a whole number of seconds from 1 to 86400.'],
+  ['ACTION_ON_PRESS_INVALID', 'Choose Start / Refresh or Start / Stop.'],
+  ['TITLE_INVALID', 'Use a title of at most 8192 characters, without NUL characters.'],
+  ['SCRIPT_IMPORT_FAILED', 'Import couldn’t be confirmed. Check this key’s settings before trying the link again.'],
+  ['JSON_IMPORT_INVALID', 'This JSON file isn’t valid for this key. Check its contents and the 1 MiB UTF-8 limit for the complete file, including the script.'],
+  ['JSON_IMPORT_READ_FAILED', 'Couldn’t read the JSON file. Choose a file you can open.'],
+  ['JSON_IMPORT_WRITE_FAILED', 'Couldn’t save the imported script. Check that your account can save files.'],
+  ['JSON_IMPORT_UNCERTAIN', 'Import couldn’t be confirmed. Check this key’s settings before trying again.'],
+  ['JSON_IMPORT_BUSY', IMPORT_BUSY],
+]);
+
+const NOTICES = new Map([
+  ['import-busy', IMPORT_BUSY],
+  ['import-unavailable', 'Import isn’t available. Reopen this key’s settings and try again.'],
+  ['import-path-invalid', 'Choose a JSON file on this computer.'],
+  ['browser-unavailable', 'Couldn’t open the browser. Try Ask ChatGPT again.'],
+  ['chatgpt-json', 'Use the JSON file from ChatGPT with Import JSON.'],
+  ['registration-failed', 'Couldn’t prepare the import link. Use Import JSON, or reopen this key’s settings and try Ask ChatGPT again.'],
 ]);
 
 const INTERVAL_PRESETS = new Set(['1', '10', '30', '60', '600', '1800', '3600']);
@@ -66,12 +81,18 @@ Append individually URL-encoded parameters:
 - cwd: optional absolute working directory
 - title: optional short, readable key title; omit to keep the current title, or leave empty to use the default
 Reuse this same Return URL for later revisions, including earlier or identical scripts. Each import saves a new unique file. The link expires if the plugin restarts or the key’s runtime owner changes; closing the inspector does not expire it. Wait for an import to finish before using another URL; callbacks received while busy are ignored, not queued.
-Provide the complete import URL on a single line inside a code block, with instructions to paste it into my browser’s address bar. This automatically saves a unique script file and configures the original key, even if its inspector is closed; it never runs the script. Ask me to review the source before using the URL, since scripts run with my permissions and are not sandboxed. Keep the complete URL under 2,000 characters. If it is too long, omit the URL and explain how to save the complete script to a local file and configure the key’s normal Executable, Arguments, and optional Working directory and Title fields.` : 'A return link is not available. Provide the complete script and explain how to save it to a local file and configure the key’s normal Executable, Arguments, and optional Working directory and Title fields; do not invent a return link.'}`;
+Provide the complete import URL on a single line inside a code block, with instructions to paste it into my browser’s address bar. This automatically saves a unique script file and configures the original key, even if its inspector is closed; it never runs the script. Ask me to review the source before using the URL, since scripts run with my permissions and are not sandboxed. Keep the complete URL under 2,000 characters. If it is too long, omit the URL and use the JSON delivery below.` : 'A return link is not available. Use the JSON delivery below; do not invent a return link.'}
+
+## JSON delivery (when the URL is too long or unavailable)
+Provide one complete downloadable .json file (or one JSON code block to save as a .json file), not a patch or a JSON-encoded URL. Required fields: source (the complete script), extension (lowercase letters/digits, no dot, at most 12 characters). Optional fields: interpreter (absolute path; required on Windows), args (literal argument text; exactly one standalone {{script}} argument when an interpreter is used, none otherwise), cwd (absolute working directory or empty), title, themeColor (six-digit hex color). Do not add OS/action tags, running-state fields, or unknown fields.
+${binding.actionUuid === TIMER_ACTION_UUID ? 'Loop also accepts rememberRunningState (boolean), intervalSeconds (whole seconds 1–86400), actionOnPress (refresh or stop).' : binding.actionUuid === RUN_ACTION_UUID ? 'Stream also accepts rememberRunningState (boolean).' : 'Run accepts no remembering, interval, or press-policy fields.'}
+Omitted options reset to defaults: empty title/cwd, themeColor #969696, remembering enabled for Stream/Loop, Loop intervalSeconds 60 and actionOnPress refresh. The complete JSON file must be at most 1 MiB UTF-8, including the script, JSON escaping, and metadata. Explain: review the complete source, then select the file with Import JSON in the intended key’s inspector. Selection automatically imports valid JSON: it stops current/pending work, clears resume intent, saves a unique managed script, and never runs it. Invalid files leave current work and settings unchanged. Scripts run with my permissions and are not sandboxed.`;
 }
 
-function installChatGptLink(document, bridge) {
+function installChatGptLink(document, bridge, controller) {
   document.getElementById('ask-chatgpt').addEventListener('click', event => {
     event.preventDefault();
+    controller.showNotice();
     let token;
     try {
       token = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
@@ -80,8 +101,8 @@ function installChatGptLink(document, bridge) {
     const prompt = scriptPrompt(registered || undefined, bridge.getConnectionState());
     // Never wait for the plugin reply before opening ChatGPT.
     const opening = bridge.openUrl(`https://chatgpt.com/?q=${encodeURIComponent(prompt)}`);
-    if (!opening) document.getElementById('settings-status').textContent = 'The browser request could not be sent. Try the ChatGPT link again.';
-    else if (!registered) document.getElementById('settings-status').textContent = 'ChatGPT requested. Automatic import is unavailable; use the local-file setup instructions.';
+    if (!opening) controller.showNotice('browser-unavailable');
+    else if (!registered) controller.showNotice('chatgpt-json');
   });
 }
 
@@ -90,6 +111,29 @@ function parseIntervalText(value) {
   const seconds = Number(value);
   return Number.isSafeInteger(seconds) && seconds >= MIN_INTERVAL_SECONDS && seconds <= MAX_INTERVAL_SECONDS
     ? seconds : undefined;
+}
+
+/** The unbound SDPI picker supplies a path; only the plugin reads and validates its contents. */
+export function installJsonImport(document, bridge) {
+  let file = document.getElementById('import-file');
+  if (!file) return;
+  function resetPicker() {
+    const replacement = file.cloneNode(false);
+    replacement.removeAttribute('value');
+    bindPicker(replacement);
+    file.replaceWith(replacement);
+    file = replacement;
+  }
+  function bindPicker(picker) {
+    picker.addEventListener('valuechange', () => {
+      if (picker !== file) return;
+      const path = picker.value;
+      if (path === '' || path === undefined) return;
+      resetPicker(); // A fresh owned component permits the same file to be selected again.
+      bridge.importJson(path);
+    });
+  }
+  bindPicker(file);
 }
 
 /** Direct non-bubbling listeners and synchronous hydration suppression are DOM-boundary seams. */
@@ -111,6 +155,7 @@ export function createInspectorController({
   let invalidPressPolicy = false;
   let bridgeStatus;
   let bridgeError;
+  let notice;
   let statusBinding;
   const listeners = [];
 
@@ -168,7 +213,7 @@ export function createInspectorController({
       if (customInterval) customInterval.hidden = true;
     }
     if (resetStatus) {
-      bridgeStatus = bridgeError = undefined;
+      bridgeStatus = bridgeError = notice = undefined;
       renderStatus();
     }
     if (timerControls) timerControls.hidden = !enabled;
@@ -179,24 +224,41 @@ export function createInspectorController({
     return Boolean(timerBinding);
   }
 
-  function showError(code) {
-    bridgeError = REASONS.has(code) ? code : 'STATE_SAVE_FAILED';
+  function showError(code, stage) {
+    notice = undefined;
+    // An unsent retry cannot acknowledge or replace an already unresolved diagnosis.
+    if (!(code === 'STATE_SAVE_FAILED' && stage === 'INSPECTOR_EDIT' && bridgeError)) {
+      bridgeError = REASONS.has(code) ? code : 'STATE_SAVE_FAILED';
+    }
     bridgeStatus = 'error';
     renderStatus();
   }
 
   function showStatus(value) {
+    if (NOTICES.has(value)) { showNotice(value); return; }
+    notice = undefined;
     if (value === 'saved' || value === 'imported') bridgeError = undefined;
-    if (value === 'saving' || value === 'saved' || value === 'error' || value === 'imported') bridgeStatus = value;
+    if (['saving', 'importing', 'saved', 'error', 'imported'].includes(value)) bridgeStatus = value;
+    renderStatus();
+  }
+
+  function showNotice(value) {
+    // Notices never dismiss an unresolved error, a local invalid draft, or current progress.
+    if (notice === NOTICES.get('registration-failed') && (value === 'browser-unavailable' || value === 'chatgpt-json')) return;
+    if (bridgeStatus === 'imported') bridgeStatus = undefined;
+    notice = NOTICES.get(value);
     renderStatus();
   }
 
   /** Local validity is an overlay, not an acknowledgment of a previously failed save. */
   function renderStatus() {
+    const progress = bridgeStatus === 'saving' ? 'Saving…' : bridgeStatus === 'importing' ? 'Importing…' : undefined;
+    const progressText = progress && notice === NOTICES.get('import-busy') ? `${progress} ${notice}` : progress;
     status.textContent = invalidIntervalText ? REASONS.get('INTERVAL_INVALID')
       : invalidPressPolicy ? REASONS.get('ACTION_ON_PRESS_INVALID')
         : bridgeStatus === 'error' ? REASONS.get(bridgeError) ?? REASONS.get('STATE_SAVE_FAILED')
-          : bridgeStatus === 'saving' ? 'Saving…' : bridgeStatus === 'imported' ? 'Script imported. Press the key to run.' : '';
+          : progressText ? progressText
+            : notice ?? (bridgeStatus === 'imported' ? 'Script imported. Press the key to run.' : '');
   }
 
   function hydrateInterval(configuration, protectedFields) {
@@ -210,8 +272,12 @@ export function createInspectorController({
     if (customInterval) customInterval.hidden = preset !== 'custom';
   }
 
-  function hydrate(configuration, protectedFields = new Set()) {
+  function hydrate(configuration, protectedFields = new Set(), { replacement = false } = {}) {
     syncActionBinding();
+    if (replacement) {
+      // A confirmed complete import supersedes local invalid drafts, unlike an ordinary save ACK.
+      invalidIntervalText = invalidPressPolicy = customSelected = false;
+    }
     if (!protectedFields.has('executable')) {
       selectedExecutable = configuration.executable;
       assign(executable, configuration.executable);
@@ -236,11 +302,19 @@ export function createInspectorController({
     }
     if (configuration.diagnosticCode && !(configuration.diagnosticCode === 'ACTION_ON_PRESS_INVALID'
       && protectedFields.has('actionOnPress'))) showError(configuration.diagnosticCode);
+    if (replacement) renderStatus();
   }
 
   function listen(control, callback, event = 'valuechange') {
     if (!control) return;
-    const listener = () => { if (!hydrating) callback(); };
+    const listener = () => {
+      if (hydrating) return;
+      // A later action retires old import success; correcting a draft must not revive it.
+      if (bridgeStatus === 'imported') bridgeStatus = undefined;
+      notice = undefined;
+      callback();
+      renderStatus();
+    };
     control.addEventListener(event, listener);
     listeners.push(() => control.removeEventListener(event, listener));
   }
@@ -318,7 +392,7 @@ export function createInspectorController({
 
   setActionBinding(bridge.getConnectionState?.());
 
-  return { hydrate, showError, showStatus, setActionBinding, dispose: () => listeners.forEach(remove => remove()) };
+  return { hydrate, showError, showStatus, showNotice, setActionBinding, dispose: () => listeners.forEach(remove => remove()) };
 }
 
 function install(window, document) {
@@ -338,11 +412,11 @@ function install(window, document) {
       latestConnection = snapshot;
       controller?.setActionBinding(snapshot);
     },
-    onSettings(configuration, protectedFields) {
-      initial = { configuration, protectedFields };
-      controller?.hydrate(configuration, protectedFields);
+    onSettings(configuration, protectedFields, options) {
+      initial = { configuration, protectedFields, options };
+      controller?.hydrate(configuration, protectedFields, options);
     },
-    onError(code) { pendingError = code; controller?.showError(code); },
+    onError(code, stage) { pendingError = { code, stage }; controller?.showError(code, stage); },
     onStatus(value) {
       pendingStatus = value;
       if (value === 'saved' || value === 'imported') pendingError = undefined;
@@ -358,7 +432,6 @@ function install(window, document) {
       event.preventDefault();
       bridge.openUrl('https://github.com/renaudcerrato/deckforge-commander');
     });
-    installChatGptLink(document, bridge);
     controller = createInspectorController({
       executable: document.getElementById('executable'),
       argsText: document.getElementById('argsText'),
@@ -375,9 +448,11 @@ function install(window, document) {
       status: document.getElementById('settings-status'),
       bridge,
     });
+    installChatGptLink(document, bridge, controller);
+    installJsonImport(document, bridge);
     controller.setActionBinding(latestConnection);
-    if (initial) controller.hydrate(initial.configuration, initial.protectedFields);
-    if (pendingError) controller.showError(pendingError);
+    if (initial) controller.hydrate(initial.configuration, initial.protectedFields, initial.options);
+    if (pendingError) controller.showError(pendingError.code, pendingError.stage);
     if (pendingStatus) controller.showStatus(pendingStatus);
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready, { once: true });

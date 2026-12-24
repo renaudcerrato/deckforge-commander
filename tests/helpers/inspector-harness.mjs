@@ -40,7 +40,11 @@ export const inspectorTestMarkup = `<html><head>
      <sdpi-item label="Title (optional)"><sdpi-textfield id="title"></sdpi-textfield></sdpi-item>
      <sdpi-item label="Theme color"><input id="themeColor" type="color" value="#abcdef" aria-label="Artwork theme color" /></sdpi-item>
    </section>
-   <section id="settings-status" role="status" aria-live="polite"></section>
+    <section aria-labelledby="import-heading"><h2 id="import-heading">Import</h2>
+       <small>Review the complete source before importing. Scripts run with your permissions and are not sandboxed. Maximum JSON size: 1 MiB.</small>
+       <sdpi-file id="import-file" accept=".json,application/json" label="Import JSON"></sdpi-file>
+    </section>
+    <section id="settings-status" role="status" aria-live="polite"></section>
    <footer><a id="github-project" href="#">GitHub ↗</a></footer>
   </body></html>`;
 
@@ -60,6 +64,7 @@ function element(tag, attributes) {
       if (!color && tag.startsWith('sdpi-')) this.dispatch('valuechange');
     },
     userEdit(next) { this.value = next; },
+    click() { this.dispatch('click'); },
     addEventListener(name, listener) {
       if (!listeners.has(name)) listeners.set(name, new Set());
       listeners.get(name).add(listener);
@@ -71,6 +76,8 @@ function element(tag, attributes) {
     },
     getAttribute(name) { return attributes.get(name) ?? null; },
     setAttribute(name, next) { attributes.set(name, String(next)); },
+    removeAttribute(name) { attributes.delete(name); },
+    cloneNode() { return element(tag, new Map(attributes)); },
     requestUpdate() { renderedHint = attributes.get('placeholder') ?? null; },
     set placeholder(next) {
       if (tag === 'sdpi-textfield' && typeof next === 'string') {
@@ -137,7 +144,7 @@ export function assertInspectorMarkup(html = authoredMarkup) {
   assert.deepEqual(scripts.map(script => script.attributes.get('src')).sort(), ['run.js', 'sdpi-components.js']);
   assert.ok(scripts.every(script => script.text.trim() === ''), 'no inline script');
   assert.equal([...nodes, ...scripts, ...styles].some(node => node.attributes.has('setting')), false);
-  assert.equal(nodes.some(node => ['button', 'sdpi-button', 'sdpi-color'].includes(node.tag)
+   assert.equal(nodes.some(node => ['button', 'sdpi-button', 'sdpi-color'].includes(node.tag)
     || ['env', 'environment', 'mode', 'enabled', 'runRequested']
        .includes(node.attributes.get('id'))), false);
   const ids = nodes.map(node => node.attributes.get('id')).filter(Boolean);
@@ -214,6 +221,15 @@ export function assertInspectorMarkup(html = authoredMarkup) {
     return { section: sections[0], heading };
   };
   const program = labelledSection('Program'), behavior = labelledSection('Behavior'), appearance = labelledSection('Appearance');
+  const importing = labelledSection('Import');
+  assert.ok(appearance.section.end <= importing.section.start, 'Import follows Appearance');
+   assert.equal(ids.some(id => ['import-preview', 'import-summary', 'import-cancel', 'import-replace'].includes(id)), false);
+   const file = byId('import-file');
+  assert.equal(file.tag, 'sdpi-file'); assert.equal(file.attributes.get('label'), 'Import JSON');
+  assert.equal(file.attributes.get('accept'), '.json,application/json');
+   assert.equal(file.attributes.has('setting'), false); assert.ok(within(file, importing.section));
+   assert.ok(nodes.some(node => node.tag === 'small' && within(node, importing.section) && node.end <= file.start
+     && /review.*source/i.test(node.text) && /permissions/i.test(node.text) && /not sandboxed/i.test(node.text)), 'source warning precedes selection');
   assert.equal(behavior.section, rememberControls, 'the entire Behavior section must use the managed visibility boundary');
   assert.ok(within(timer, behavior.section), 'timer-controls must be within Behavior');
   const orderedFields = (group, fields) => {
@@ -228,7 +244,7 @@ export function assertInspectorMarkup(html = authoredMarkup) {
   assert.ok(program.section.end <= behavior.section.start && behavior.section.end <= appearance.section.start, 'Program, Behavior, Appearance section order');
   const footers = nodes.filter(node => node.tag === 'footer' && within(byId('github-project'), node));
   assert.equal(footers.length, 1, 'project link belongs to one footer');
-  assert.ok(appearance.section.end <= status.start && status.end <= footers[0].start, 'status and footer must follow Appearance');
+  assert.ok(importing.section.end <= status.start && status.end <= footers[0].start, 'status and footer must follow Import');
   const itemFor = node => {
     for (let parent = node.parent; parent; parent = parent.parent) if (parent.tag === 'sdpi-item') return parent;
   };
@@ -272,6 +288,16 @@ export function createInspectorFixture(html = inspectorTestMarkup) {
     assert.equal(elements.has(id), false, 'bindings must be unique');
     elements.set(id, field);
     fields[id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = field;
+    function bindReplacement(current) {
+      current.replaceWith = replacement => {
+        assert.equal(elements.get(id), current, 'replace only the currently owned picker');
+        replacement.parentElement = current.parentElement;
+        elements.set(id, replacement);
+        fields[id.replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = replacement;
+        bindReplacement(replacement);
+      };
+    }
+    bindReplacement(field);
     if (attributes.get('role') === 'status') fields.status = field;
   }
   return { fields, elements, getElementById: id => elements.get(id) ?? null };

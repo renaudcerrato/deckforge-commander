@@ -31,6 +31,8 @@ export interface TimerSession {
 	keyUp(): Promise<void>;
 	/** Caller owns complete configuration writes; plugin intent saves use the injected authority. */
 	applySettings(settings: unknown): Promise<void>;
+	/** Cancel gestures, deadlines and pending starts; require certain cleanup before replacement. */
+	stopForReplacement(): Promise<void>;
 	/** Pause future launches, retain due time, and allow an owned process to finish hidden. */
 	disappear(): Promise<void>;
 	/** Disconnect safely stops. Remembered enabled intent resumes once when connected and visible. */

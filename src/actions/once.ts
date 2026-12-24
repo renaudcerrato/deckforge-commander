@@ -49,7 +49,7 @@ export class OnceAction extends ProgramRuntimeAction<OnceSettings, OnceStateCoor
 
 	override onKeyDown(ev: KeyDownEvent<OnceSettings>): Promise<void> {
 		const record = this.getSession(ev.action.id, ev.action);
-		if (!record?.active || record.hidden) return Promise.resolve();
+		if (!record?.active || record.hidden || record.replacing) return Promise.resolve();
 		if (!record.initialized) this.observe(record, ev.payload.settings);
 		this.inspectSettings("ON_KEY_DOWN", record.state.getSettings());
 		return record.session.keyDown();
@@ -57,6 +57,6 @@ export class OnceAction extends ProgramRuntimeAction<OnceSettings, OnceStateCoor
 
 	override onKeyUp(ev: KeyUpEvent<OnceSettings>): Promise<void> {
 		const record = this.getSession(ev.action.id, ev.action);
-		return record?.active && !record.hidden ? record.session.keyUp() : Promise.resolve();
+		return record?.active && !record.hidden && !record.replacing ? record.session.keyUp() : Promise.resolve();
 	}
 }

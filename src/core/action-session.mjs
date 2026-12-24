@@ -871,6 +871,7 @@ export function createActionSession({
 
   return {
     appear, press, applySettings, disappear, setConnected, reconcileAvailability,
+    stopForReplacement: () => stopForIntent(),
     persistenceFailed, refreshAppearance, whenIdle, getState,
   };
 }

@@ -22,7 +22,7 @@ import { copySettings, equalJson as sameSettingsJson } from "../core/settings-au
 import { settingsDiagnosticCode } from "../core/settings.mjs";
 import type { ExecutionSettings } from "../core/settings.mjs";
 import { DEFAULT_THEME_COLOR, settingsThemeColor } from "../core/theme.mjs";
-import { parseScriptDraft, writeImportedScript } from "../script-import";
+import { parseScriptDraft, parseScriptDocument, readScriptDocument, writeImportedScript } from "../script-import";
 import type { ScriptDraft } from "../script-import";
 
 /** Complete-settings authority operations, without any action-specific saved intent. */
@@ -42,6 +42,7 @@ export interface ProgramSession {
 	appear(settings: unknown): Promise<void>;
 	disappear(): Promise<void>;
 	applySettings(settings: unknown): Promise<void>;
+	stopForReplacement(): Promise<void>;
 	setConnected(connected: boolean): Promise<void>;
 	persistenceFailed(): Promise<void>;
 	getState(): { visible: boolean; cleanupBlocked?: boolean };
@@ -98,6 +99,7 @@ export type SessionRecord<State extends ProgramState = ProgramState, Session ext
 	ready: Promise<void>;
 	ownedRun?: ProcessRun;
 	scriptImport?: { token: string; sequence: number; busy: boolean };
+	replacing: boolean;
 	importScript(draft: ScriptDraft): Promise<void>;
 	retire(): Promise<void>;
 };
@@ -116,7 +118,7 @@ export async function receiveScriptImport(path: string, query: URLSearchParams, 
 	const token = query.get("token");
 	for (const record of owners.values()) {
 		const pending = record.scriptImport;
-		if (!record.active || !pending || pending.token !== token || pending.busy) continue;
+		if (!record.active || !pending || pending.token !== token || pending.busy || record.replacing) continue;
 		try {
 			const draft = parseScriptDraft(Object.fromEntries([...query].filter(([key]) => key !== "token")));
 			await record.importScript(draft);
@@ -130,7 +132,7 @@ function saveFailed(): Error {
 }
 
 type InspectorRequest = {
-	type: "canvas:hello" | "canvas:claim" | "canvas:edit" | "canvas:script";
+	type: "canvas:hello" | "canvas:claim" | "canvas:edit" | "canvas:script" | "canvas:import";
 	context: string;
 	inspectorId: string;
 	requestId: number;
@@ -186,7 +188,7 @@ function inspectorRequest(payload: unknown, context: string): InspectorRequest |
 	const value = payload as InspectorRequest;
 	if (value.context !== context || typeof value.inspectorId !== "string" || value.inspectorId.length > 128
 		|| value.inspectorId.length === 0 || !Number.isSafeInteger(value.requestId) || value.requestId < 1) return undefined;
-	if (!["canvas:hello", "canvas:claim", "canvas:edit", "canvas:script"].includes(value.type)) return undefined;
+	if (!["canvas:hello", "canvas:claim", "canvas:edit", "canvas:script", "canvas:import"].includes(value.type)) return undefined;
 	const keys = value.type === "canvas:hello"
 		? ["type", "context", "inspectorId", "requestId"]
 		: value.type === "canvas:claim"
@@ -370,6 +372,14 @@ export abstract class ProgramRuntimeAction<Settings extends StoredSettings, Stat
 		let diagnosticStage = "PLUGIN_EDIT_BEGIN";
 		try {
 			if (record.persistenceUncertain) throw saveFailed();
+			if (record.replacing) {
+				if (request.type === "canvas:import") throw Object.assign(new Error("Import busy."), { diagnosticCode: "JSON_IMPORT_BUSY" });
+				throw saveFailed();
+			}
+			if (request.type === "canvas:import") {
+				await this.handleJsonImport(record, request);
+				return;
+			}
 			if (request.type === "canvas:script") {
 				const command = copySettings(request.changes);
 				if (Object.keys(command).some(key => key !== "token") || record.scriptImport?.busy || record.state.isBlocked()
@@ -411,6 +421,13 @@ export abstract class ProgramRuntimeAction<Settings extends StoredSettings, Stat
 			try {
 				if (Object.getOwnPropertyDescriptor(error, "diagnosticCode")?.value === "STATE_SAVE_FAILED") code = "STATE_SAVE_FAILED";
 			} catch { /* Inspect only a fixed reason, never an exception message. */ }
+			if (request.type === "canvas:import") {
+				code = "JSON_IMPORT_UNCERTAIN";
+				try {
+					const reason = Object.getOwnPropertyDescriptor(error, "diagnosticCode")?.value;
+					if (["JSON_IMPORT_INVALID", "JSON_IMPORT_READ_FAILED", "JSON_IMPORT_WRITE_FAILED", "JSON_IMPORT_BUSY"].includes(reason)) code = reason;
+				} catch { /* No exception content crosses the import boundary. */ }
+			}
 			await this.reply(record, request, {
 				status: "error",
 				diagnosticCode: code,
@@ -434,7 +451,7 @@ export abstract class ProgramRuntimeAction<Settings extends StoredSettings, Stat
 
 	private async importScript(record: SessionRecord, draft: ScriptDraft): Promise<void> {
 		const pending = record.scriptImport;
-		if (!pending || pending.busy) return;
+		if (!pending || pending.busy || record.replacing) return;
 		pending.busy = true;
 		// Each callback targets the current configuration, not the revision that opened ChatGPT.
 		const revision = record.state.getRevision();
@@ -469,6 +486,61 @@ export abstract class ProgramRuntimeAction<Settings extends StoredSettings, Stat
 				} catch { /* A closed or different inspector never gates the import. */ }
 			}
 			pending.busy = false;
+		}
+	}
+
+	private async handleJsonImport(record: SessionRecord, request: InspectorRequest): Promise<void> {
+		if (record.scriptImport?.busy) throw Object.assign(new Error("Import busy."), { diagnosticCode: "JSON_IMPORT_BUSY" });
+		const command = copySettings(request.changes);
+		if (Object.keys(command).length !== 1 || typeof command.path !== "string") throw saveFailed();
+		const selectedRevision = record.state.getRevision();
+		const context = record.runtime.current.id;
+		const actionUuid = record.runtime.current.manifestId;
+		const current = () => currentRequest(record, request) && owners.get(context) === record
+			&& !record.persistenceUncertain && !record.state.isBlocked() && !record.scriptImport?.busy;
+		const selected = () => current() && selectedRevision === record.state.getRevision() && !record.replacing;
+		await record.ready;
+		await record.state.whenIdle();
+		if (!selected()) throw saveFailed();
+		let document;
+		try { document = await readScriptDocument(command.path); }
+		catch (error) {
+			const code = Object.getOwnPropertyDescriptor(error, "diagnosticCode")?.value;
+			throw Object.assign(new Error("Import failed."), {
+				diagnosticCode: code === "JSON_IMPORT_INVALID" ? code : "JSON_IMPORT_READ_FAILED",
+			});
+		}
+		if (!selected()) throw saveFailed();
+		// Validate the complete selected bytes before stopping work, saving settings, or creating a script.
+		let draft;
+		try { draft = parseScriptDocument(document, actionUuid); }
+		catch { throw Object.assign(new Error("Import failed."), { diagnosticCode: "JSON_IMPORT_INVALID" }); }
+		record.replacing = true;
+		try {
+			if (!current() || selectedRevision !== record.state.getRevision()) throw saveFailed();
+			const stopping = record.session.stopForReplacement();
+			// stopForReplacement synchronously cancels intent and may save cleared resume intent.
+			const revision = record.state.getRevision();
+			await record.ready;
+			await stopping;
+			await record.session.whenIdle();
+			await record.state.whenIdle();
+			if (!current() || revision !== record.state.getRevision() || record.cleanupBlocked
+				|| record.session.getState().cleanupBlocked) throw saveFailed();
+			let changes;
+			try { changes = await writeImportedScript(draft); }
+			catch { throw Object.assign(new Error("Import failed."), { diagnosticCode: "JSON_IMPORT_WRITE_FAILED" }); }
+			if (!current() || revision !== record.state.getRevision()) throw saveFailed();
+			const { source: _source, extension: _extension, interpreter: _interpreter, args: _args, cwd: _cwd, ...preferences } = draft;
+			const saving = record.state.editConfiguration({ ...changes, ...preferences });
+			const applying = record.session.applySettings(record.state.getSettings());
+			const [result] = await Promise.all([saving, applying]);
+			await record.state.whenIdle();
+			if (!current() || result.status !== "saved" || result.revision !== record.state.getRevision()) throw saveFailed();
+			await this.reply(record, request, { status: "saved", settings: record.state.getSettings() });
+		} finally {
+			record.replacing = false;
+			await this.showSafetyError(record);
 		}
 	}
 
@@ -636,7 +708,7 @@ export abstract class ProgramRuntimeAction<Settings extends StoredSettings, Stat
 			importScript: draft => this.importScript(record, draft),
 			handshakes: new Map(), retiredInspectors: new Set(previous?.retiredInspectors),
 			handshakeVersion: previous?.handshakeVersion ?? 0,
-			active: true, hidden: false, pendingWrite: false,
+			active: true, hidden: false, pendingWrite: false, replacing: false,
 			persistenceUncertain: previous?.persistenceUncertain === true,
 			cleanupBlocked: previous?.cleanupBlocked === true,
 			ready: Promise.resolve(),

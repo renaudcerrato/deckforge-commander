@@ -45,7 +45,7 @@ export class RunAction extends ProgramRuntimeAction<RunSettings, RunStateCoordin
 
 	override async onKeyDown(ev: KeyDownEvent<RunSettings>): Promise<void> {
 		const record = this.getSession(ev.action.id, ev.action);
-		if (!record?.active || record.hidden) return Promise.resolve();
+		if (!record?.active || record.hidden || record.replacing) return Promise.resolve();
 		if (!record.initialized) this.observe(record, ev.payload.settings);
 		const settings = record.state.getSettings();
 		this.inspectSettings("ON_KEY_DOWN", settings);
